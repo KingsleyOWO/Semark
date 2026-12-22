@@ -48,10 +48,9 @@ _HAN_RE = re.compile(r"[一-鿿]")
 _KANA_RE = re.compile(r"[぀-ヿ]")
 
 # Variant glyphs MinerU's OCR emits from the same fonts that produce 税/脱, but
-# which opencc's s2t leaves untouched — so the detection gate in
-# ``to_taiwan_traditional`` reads a document full of them as pure zh-TW and
-# returns it byte-identical. They are encodable and traditional, just not the
-# Taiwan standard form, so nothing downstream flags them either.
+# which opencc leaves untouched, so the conversion below never sees them. They
+# are traditional, just not the Taiwan standard form, so nothing downstream
+# flags them either.
 #
 # Live evidence (2026-08-10, 167-document run), counted per line and split by
 # whether the line carries kana:
@@ -85,101 +84,93 @@ def fix_mainland_vocab(text: str) -> str:
     return text
 
 
-# opencc rewrites 台→臺, 布→佈, 占→佔, 干→幹, 了→瞭, 合→閤 — but every
-# left-hand form is standard zh-TW (台灣, 新台幣, 公布, 布局, 占比, 干擾,
-# 展示了, 結合中央). Two consequences, both seen live on 2026-08-07: the
-# detector below read ordinary Taiwanese prose as simplified, and once a
-# document did carry a genuinely simplified glyph the converter rewrote these
-# characters throughout.
-#
-# 合 joined the table on 2026-08-11 from the same 167-document run. opencc
-# applies 合→閤 only before 中 (結合中央, 投資組合中, 能源組合中, 淨零競合中,
-# 聯合中小型製作公司 — while 符合中華民國 is untouched), which is why it went
-# unnoticed: 6 documents shipped with 閤中, and because s2t makes the rewrite
-# too, prose with no simplified glyph at all tripped the gate and was handed to
-# s2tw wholesale. Folding here fixes both halves — the false detection and the
-# rewrite. Deliberate 閤 (閤家平安, 閤第光臨) is safe: s2t and s2tw both leave
-# 閤 alone, so _restore_zh_tw_variants' ``conv`` branch returns it unchanged.
-#
-# Trade-off: a genuinely simplified 干净/一只 keeps the simplified glyph. The
-# converter only ever runs on mostly-zh-TW text here, where preserving the
-# author's spelling is the safer error.
-_ZH_TW_VARIANT_PAIRS = (
-    ("臺", "台"),
-    ("佈", "布"),
-    ("佔", "占"),
-    ("幹", "干"),
-    ("瞭", "了"),
-    ("閤", "合"),
-    # 2026-10-08: 商業周刊/今周刊 are titles and 周年 is standard zh-TW; s2tw made them 週.
-    ("週", "周"),
+# opencc rewrites 台→臺, 布→佈, 占→佔, 干→幹, 了→瞭, 合→閤, 周→週 — but every
+# left-hand form is standard zh-TW (台灣, 公布, 占比, 干擾, 展示了, 結合中央,
+# 今周刊). They keep the author's spelling even in a line that is otherwise
+# simplified: a genuinely simplified 干净 keeps 干, the safer of the two errors.
+_ZH_TW_VARIANT_CHARS = frozenset("台布占干了合周")
+
+
+# Big5 also codes these, as obscure characters of their own. In running text
+# they are only ever the simplified form. Left out on purpose, because Taiwan
+# writes them: 涂 (surname), 厘 (公厘), 蔘, 覈, 熏, 庄, 淀, 离, 羡, 棱, 鍼.
+_SIMPLIFIED_IN_BIG5 = frozenset(
+    "万与价优体党厂吨圣复宁岭异忏怀怜惊扰据机极构柜气泞洁洼痒确种网篱肮胜腊蜡苹茧蚕触赶踊适洒"
 )
-_ZH_TW_VARIANT_CHARS = frozenset(source for _, source in _ZH_TW_VARIANT_PAIRS)
 
 
-def _normalize_variants_for_detection(text: str) -> str:
-    """Fold the ambiguous pairs together so only genuinely simplified glyphs
-    count as evidence that a conversion is needed."""
-    for converted, source in _ZH_TW_VARIANT_PAIRS:
-        text = text.replace(converted, source)
-    return text
+def _taiwan_glyph(char: str) -> bool:
+    """Whether Taiwan writes this glyph. Big5 holds 范, 里, 娘 and 雇, which
+    opencc calls simplified, and holds no 税, 户, 内 or 质."""
+    if char in _SIMPLIFIED_IN_BIG5:
+        return False
+    try:
+        char.encode("big5")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
-def _restore_zh_tw_variants(source: str, converted: str) -> str:
-    """Put the author's own variant choice back after conversion, so a document
-    written with 台灣 keeps 台灣 and one written with 臺灣 keeps 臺灣."""
-    if len(source) != len(converted):
-        return converted
+# One misread glyph in a short table cell (「雇主户籍」) says nothing about its
+# neighbours. Simplified prose shows several different ones within a sentence.
+_SIMPLIFIED_LINE_GLYPHS = 2
+
+
+def _line_to_taiwan(line: str) -> str:
+    to_tw, to_simplified = _get_opencc("s2tw"), _get_opencc("t2s")
+    if to_tw is None or to_simplified is None:
+        return line
+    converted = to_tw.convert(line)
+    if len(converted) != len(line):
+        converted = "".join(to_tw.convert(char)[:1] or char for char in line)
+    foreign = {
+        src
+        for src, conv in zip(line, converted, strict=True)
+        if src != conv and not _taiwan_glyph(src)
+    }
+    if not foreign:
+        return line
+    # Simplified text holds no character that simplifying would change. A line
+    # that does is zh-TW with misread glyphs in it.
+    simplified = (
+        len(foreign) >= _SIMPLIFIED_LINE_GLYPHS and to_simplified.convert(line) == line
+    )
     return "".join(
-        src if src in _ZH_TW_VARIANT_CHARS else conv
-        for src, conv in zip(source, converted, strict=True)
+        conv if src in foreign or (simplified and src not in _ZH_TW_VARIANT_CHARS) else src
+        for src, conv in zip(line, converted, strict=True)
     )
 
 
 def to_taiwan_traditional(text: str) -> str:
-    """Convert text that carries simplified Chinese to zh-TW.
+    """Convert simplified Chinese to zh-TW without touching correct zh-TW.
 
     Two producers feed this: MinerU's text layer, whose OCR misreads single
     glyphs (稅→税, 脫→脱), and the local VLM, which occasionally ruminates in
-    simplified Chinese and mainland terms. Detection first: text that the plain
-    s2t pass leaves unchanged has no simplified content and passes through
-    byte-identical, so genuine zh-TW prose (and English) is never rewritten.
-    The 了/瞭 particle ambiguity is repaired on both sides of the gate — the
-    detector itself trips on it.
+    simplified Chinese. Two kinds of character come out changed:
 
-    One class of damage cannot use that gate at all: variant glyphs the
-    detector does not recognise as simplified (凈, 説). They are fixed
-    unconditionally by ``_NON_TAIWAN_VARIANT_GLYPHS`` below, placed after the
-    kana guard so Japanese keeps 解説.
+    * a glyph Taiwan does not use (税, 脱, 内, 质) — always;
+    * a glyph Taiwan uses for another word (范, 里, 娘, 雇, 后, 面) — only inside a line written in simplified Chinese throughout.
+
+    The second kind used to change whenever any part of the text looked
+    simplified to opencc's s2t, and s2t counts 范, 里, 娘 and 雇 themselves as
+    simplified. On 41 Taiwanese Word reports that rewrote 485 characters, nearly
+    all of them correct as written: surnames, 娘家, 里長, 雇主.
+
+    The price is a simplified fragment made only of glyphs both scripts share
+    (「面包」): it stays as it is.
+
+    s2tw, not s2twp: the phrase table rewrites correct zh-TW vocabulary
+    (數據→資料, 設備→裝置, 零組件→零元件). Deliberate term localisation stays in
+    the small, reviewed ``_MAINLAND_VOCAB_FIXES`` table above.
     """
     if not text or not _HAN_RE.search(text):
         return text
+    # Line by line: a bibliography mixes zh-TW prose with Japanese titles, and
+    # one simplified paragraph says nothing about the next.
+    if "\n" in text:
+        return "\n".join(to_taiwan_traditional(line) for line in text.split("\n"))
     if _KANA_RE.search(text):
-        # Guarding the whole string is too coarse for a bibliography, which
-        # mixes zh-TW prose with Japanese titles line by line — one Japanese
-        # entry let 脱碳 survive in the Chinese sentences around it. Recursion
-        # terminates: each line carries no newline of its own.
-        if "\n" in text:
-            return "\n".join(to_taiwan_traditional(line) for line in text.split("\n"))
         return text
-    # Past the kana guard this text is not Japanese, so the variant fix is
-    # safe. It has to run *before* the gate below and independently of it:
-    # s2t maps these glyphs to themselves, so a document whose only defect is
-    # 凈零/説明 returns unchanged from the detector and never reaches s2tw.
-    # 1:1 substitution keeps the length, which _restore_zh_tw_variants needs.
-    text = text.translate(_NON_TAIWAN_VARIANT_GLYPHS)
-    detector = _get_opencc("s2t")
-    if detector is None:
-        return text
-    if _normalize_variants_for_detection(detector.convert(text)) == _normalize_variants_for_detection(text):
-        return text
-    # s2tw, not s2twp. One stray simplified glyph (税/脱 out of MinerU's text
-    # layer) is enough to trip the gate, and s2twp then applies its phrase
-    # table to the WHOLE document — rewriting correct zh-TW as it goes
-    # (數據→資料, 設備→裝置, 零組件→零元件, 台→臺). s2tw fixes the glyphs and
-    # leaves vocabulary alone; deliberate term localisation stays in the small,
-    # reviewed _MAINLAND_VOCAB_FIXES table above.
-    converter = _get_opencc("s2tw")
-    if converter is None:
-        return text
-    return _restore_zh_tw_variants(text, converter.convert(text))
+    # Past the kana guard this is not Japanese, so 凈/説 are misreadings. opencc
+    # maps both to themselves; nothing below would see them.
+    return _line_to_taiwan(text.translate(_NON_TAIWAN_VARIANT_GLYPHS))

@@ -22,6 +22,7 @@ from docx.text.paragraph import Paragraph
 
 from app.adapters.metafile import metafile_bitmap
 from app.adapters.word_drawings import Chart, drawings
+from app.adapters.word_headings import heading_levels
 from app.adapters.word_package import XML_PARSER, readable_package
 from app.adapters.word_revisions import accept_tracked_changes
 
@@ -73,6 +74,8 @@ def _parse_word_document(input_path: Path, output_dir: Path) -> WordParseResult:
     # so list numbers are counted once, in document order, before any of it.
     _NUMBER_LABELS.set(_number_labels(document))
 
+    headings = heading_levels(
+        document, [block for block in _iter_block_items(document) if isinstance(block, Paragraph)], _paragraph_text)
     content_items: list[dict[str, Any]] = []
     markdown_lines: list[str] = []
     notes = _note_texts(document)
@@ -155,7 +158,7 @@ def _parse_word_document(input_path: Path, output_dir: Path) -> WordParseResult:
         if isinstance(block, Paragraph):
             text = _paragraph_text(block)
             if text:
-                level = _paragraph_level(block)
+                level = headings.get(block._p, 0)
                 content_items.append(
                     {
                         "type": "text",
@@ -527,21 +530,6 @@ def _format_number(value: int, fmt: str) -> str:
     if fmt == "decimalEnclosedCircle" and 1 <= value <= 20:
         return chr(0x2460 + value - 1)
     return str(value)
-
-
-def _paragraph_level(paragraph: Paragraph) -> int:
-    style_name = paragraph.style.name if paragraph.style else ""
-    if style_name.startswith("Heading"):
-        suffix = style_name.replace("Heading", "").strip()
-        if suffix.isdigit():
-            return max(1, min(int(suffix), 6))
-        return 1
-    if style_name.startswith("標題"):
-        suffix = style_name.replace("標題", "").strip()
-        if suffix.isdigit():
-            return max(1, min(int(suffix), 6))
-        return 1
-    return 0
 
 
 def _paragraph_image_rel_ids(paragraph: Paragraph) -> list[str]:

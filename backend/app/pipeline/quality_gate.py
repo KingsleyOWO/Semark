@@ -246,20 +246,27 @@ def apply_parse_report(
 ) -> None:
     """Keep conversion diagnostics after semantic repair, which cannot repair source bytes."""
     result.stats["parse"] = report
+    english = resolve_semantic_output_language(semantic_output_language) == "en"
     warnings = report.get("conversion_warnings") or []
-    if not warnings:
+    damaged = report.get("damaged_pictures") or []
+    if warnings:
+        result.issues.append(QualityGateIssue(
+            code="source_conversion_warning",
+            severity="high",
+            message=("Word-to-PDF conversion reported warnings. Check that images and layout are complete."
+                     if english else "Word 轉 PDF 時回報異常，請確認圖片與版面是否完整。"),
+            evidence={"warnings": warnings},
+        ))
+    if damaged:
+        result.issues.append(QualityGateIssue(
+            code="source_picture_damaged",
+            severity="high",
+            message=("The Word file holds damaged pictures; only the part that still opens was read."
+                     if english else "Word 檔內有圖片損毀，只讀到還能開啟的部分。"),
+            evidence={"pictures": damaged},
+        ))
+    if not warnings and not damaged:
         return
-    message = (
-        "Word-to-PDF conversion reported warnings. Check that images and layout are complete."
-        if resolve_semantic_output_language(semantic_output_language) == "en"
-        else "Word 轉 PDF 時回報異常，請確認圖片與版面是否完整。"
-    )
-    result.issues.append(QualityGateIssue(
-        code="source_conversion_warning",
-        severity="high",
-        message=message,
-        evidence={"warnings": warnings},
-    ))
     result.status = _status_from_issues(result.issues)
     result.score = min(result.score, _score_from_issues(result.issues))
     result.stats.update(

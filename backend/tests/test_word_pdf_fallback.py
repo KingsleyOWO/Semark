@@ -35,7 +35,7 @@ def _word_file(path: Path, fault: str | None = None):
             for name in source.namelist():
                 output.writestr(name, source.read(name), compress_type=zipfile.ZIP_STORED)
         with zipfile.ZipFile(raw) as archive:
-            info = archive.getinfo("word/media/image1.png")
+            info = archive.getinfo("word/document.xml")  # damaged text, not a damaged picture
         data = bytearray(raw.getvalue())
         name_len, extra_len = struct.unpack_from("<HH", data, info.header_offset + 26)
         data[info.header_offset + 30 + name_len + extra_len + 40] ^= 1
@@ -94,6 +94,7 @@ def _pdf_stubs(stage, monkeypatch, *, warnings=(), mineru_error=None, empty=Fals
 async def test_word_failure_uses_pdf_and_preserves_source_previews_and_cache(word_stage, monkeypatch, fault):
     stage, source = word_stage
     _word_file(source, fault)
+    monkeypatch.setattr("app.adapters.word_package.MAX_XML_PART", 10_000_000)
     original = source.read_bytes()
     converter, parser = _pdf_stubs(stage, monkeypatch, warnings=["libpng error: damaged image"])
 

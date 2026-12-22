@@ -21,6 +21,7 @@ from docx.table import Table, _Cell
 from docx.text.paragraph import Paragraph
 
 from app.adapters.metafile import metafile_bitmap
+from app.adapters.word_package import XML_PARSER, readable_package
 from app.adapters.word_revisions import accept_tracked_changes
 
 
@@ -56,7 +57,8 @@ def _parse_word_document(input_path: Path, output_dir: Path) -> WordParseResult:
     output_root.mkdir(parents=True, exist_ok=True)
 
     try:
-        document = Document(input_path)
+        package, damaged_pictures = readable_package(input_path)
+        document = Document(package)
     except Exception as exc:
         return WordParseResult(
             success=False,
@@ -226,6 +228,7 @@ def _parse_word_document(input_path: Path, output_dir: Path) -> WordParseResult:
             "paragraph_count": paragraph_count,
             "table_count": table_count,
             "image_count": image_count,
+            "damaged_pictures": damaged_pictures,
         },
     )
 
@@ -239,7 +242,7 @@ def _note_texts(document: DocumentType) -> dict[tuple[str, str], str]:
         kind = {"/word/footnotes.xml": "footnote", "/word/endnotes.xml": "endnote"}.get(str(part.partname))
         if not kind:
             continue
-        root = etree.fromstring(part.blob)
+        root = etree.fromstring(part.blob, XML_PARSER)
         for note in root.iter(qn(f"w:{kind}")):
             if note.get(qn("w:type")):
                 continue
@@ -580,7 +583,7 @@ def _export_image(
         return exported_images[rel_id]
 
     image_part = document.part.related_parts.get(rel_id)
-    if not image_part or not hasattr(image_part, "blob"):
+    if not image_part or not getattr(image_part, "blob", b""):
         return None
 
     suffix = Path(str(getattr(image_part, "partname", ""))).suffix.lower()

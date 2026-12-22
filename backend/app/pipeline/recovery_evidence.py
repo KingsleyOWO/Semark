@@ -76,7 +76,9 @@ def native_materials(inventory, page, folder):
     if source_path and source_path.suffix.lower() == '.docx':
         signatures = {signature: m for m in materials if 'blob' in m
                       if (signature := _pixels(m['blob'])) is not None}
-        with zipfile.ZipFile(source_path) as archive:
+        from app.adapters.word_package import readable_package
+
+        with zipfile.ZipFile(readable_package(source_path)[0]) as archive:
             total = 0
             for info in archive.infolist()[:1000]:
                 if not info.filename.startswith('word/media/') or info.file_size > 20_000_000:

@@ -190,10 +190,13 @@ def drawable_word_copy(source, folder):
 
     The part keeps its name: LibreOffice reads a picture by its bytes, and Word
     relationships, content types and image hashes stay as they are. None when the
-    document has neither.
+    document has neither, and no damaged picture.
     """
+    from app.adapters.word_package import XML_PARSER, readable_package
+
+    package, damaged = readable_package(source)
     replaced = {}
-    with zipfile.ZipFile(source) as archive:
+    with zipfile.ZipFile(package) as archive:
         for info in archive.infolist():
             if info.filename.startswith("word/media/") and info.filename.lower().endswith(".emf"):
                 image = metafile_bitmap(archive.read(info))
@@ -202,11 +205,11 @@ def drawable_word_copy(source, folder):
                     image.save(buffer, "PNG")
                     replaced[info.filename] = buffer.getvalue()
             elif is_revised_part(info.filename):
-                root = etree.fromstring(archive.read(info))
+                root = etree.fromstring(archive.read(info), XML_PARSER)
                 if accept_tracked_changes(root):
                     replaced[info.filename] = etree.tostring(root, xml_declaration=True, encoding="UTF-8",
                                                              standalone=True)
-        if not replaced:
+        if not replaced and not damaged:
             return None
         folder = Path(folder)
         if folder.exists():

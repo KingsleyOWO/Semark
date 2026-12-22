@@ -78,9 +78,9 @@ def word_image_matches(blocks, source, pdf_path, *, evidence_dir=None):
     ]
     if not eligible or not source or source.suffix.lower() != ".docx":
         return {}
-    from docx import Document
+    from app.adapters.word_package import open_word
 
-    document = Document(source)
+    document = open_word(source)
     sources, by_rel, evidence = {}, {}, {}
     for block in eligible:
         meta = block.payload["word_source"]

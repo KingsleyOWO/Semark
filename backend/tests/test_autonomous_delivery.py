@@ -121,6 +121,33 @@ async def test_unverified_heading_excludes_dependent_paragraph(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('title_status,titles', [('needs_review', 0), ('verified', 1)])
+async def test_words_own_heading_does_not_hold_back_its_chapter(tmp_path, title_status, titles):
+    """A chapter title also stands on the contents page, so its page often cannot be told. It is the
+    file's own text: a chapter must not drop out of retrieval for it, as a guessed heading's would."""
+    native = {'word_source': {'source': 'native_docx'}}
+    blocks = [Block(block_id='title', type=BlockType.TEXT, page_idx=0,
+                    payload={'text': 'Results 2027', 'text_level': 1, **native}),
+              Block(block_id='body', type=BlockType.TEXT, page_idx=1, payload={'text': 'Revenue 100.', **native})]
+    ir, source = fixture(tmp_path, pages=2, blocks=blocks)
+    (tmp_path / 'outputs/chunks.jsonl').write_text(json.dumps({
+        'chunk_id': 'c', 'block_ids': ['title', 'body'], 'content': '# Results 2027\n\nRevenue 100.'}))
+    def review(_, v):
+        for b in v['blocks']:
+            b['context_complete'] = False
+            if b['block_id'] == 'title' and title_status != 'verified':
+                b['status'] = title_status
+                v.update(source_complete=False, issues=['Title.'])
+        return v
+    model = AuditModel(review)
+    ir, _ = await DocumentReview(config(), model, model).run(ir, tmp_path, source_path=source)
+    finalize_delivery(ir, tmp_path, config())
+    contents = [c['content'] for c in read_chunks(tmp_path)]
+    assert sum('Revenue 100.' in c for c in contents) == 1
+    assert sum('Results 2027' in c for c in contents) == titles
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('target', ['evidence', 'delivery', 'export', 'report'])
 async def test_stale_or_tampered_evidence_cannot_be_used(tmp_path, target):
     ir, source = fixture(tmp_path)

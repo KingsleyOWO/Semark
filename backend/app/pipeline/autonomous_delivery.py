@@ -150,6 +150,10 @@ def build_automatic_delivery(ir, run_path, config, review_summary, ledger, upstr
                             "unreadable_source" if block.payload.get("agentic_gap") else
                             "source_evidence_invalid" if not valid else
                             "source_not_mapped" if not source_pages else "content_or_context_unverified")
+    # A heading Word itself names is the source, not a reading of it. It also stands on the contents
+    # page, so its own page often stays unknown; its chapter does not drop out of retrieval for that.
+    unmapped_titles = {b.block_id for b in ir.blocks if b.payload.get("text_level", 0) and word_text(b)} - eligible
+    dependencies = {bid: deps - (unmapped_titles - recorded.get(bid, set())) for bid, deps in dependencies.items()}
     pictures = {b.block_id for b in ir.blocks if is_picture_content(b) and not rendered[b.block_id][1]}
     unverified_pictures = {bid for bid in pictures if reasons.get(bid) in _UNVERIFIED_PICTURE_REASONS} if valid else set()
     # Dependants cannot survive missing required context, including chains. Navigation alone is not required:

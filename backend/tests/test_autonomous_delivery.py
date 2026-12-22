@@ -435,7 +435,7 @@ async def test_verified_picture_content_is_verified_in_metadata_and_labelled_for
     assert 'Image content' not in picture['content']
     assert picture['metadata']['source_verified'] is True
     delivery = (tmp_path / 'outputs/delivery.md').read_text()
-    assert '[Image content: automatic reading, verified]\nShelves of boxed puzzles' in delivery
+    assert '[Image content: automatic reading; no error found against the source page]\nShelves of boxed puzzles' in delivery
 
 
 @pytest.mark.asyncio
@@ -537,7 +537,7 @@ async def test_picture_citing_its_section_title_is_not_held_back_by_the_cover_ti
     # drags it to unverified (decided 2026-10-13).
     assert picture['metadata']['unverified_block_ids'] == []
     assert all('cover' not in c['block_ids'] for c in chunks)
-    assert '[Image content: automatic reading, verified]\nA green sailing ship logo, 1982' in (
+    assert '[Image content: automatic reading; no error found against the source page]\nA green sailing ship logo, 1982' in (
         outputs / 'delivery.md').read_text()
 
 

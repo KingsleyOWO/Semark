@@ -156,6 +156,35 @@ def picture_content_confirmed(page, block_id, names, delivered):
     return True
 
 
+def picture_evidence(pages, ids, delivered, read_lines):
+    """What a confirmed picture was checked with: ``second_reading`` or only the ``page_review``.
+
+    A page review is a model finding nothing to object to. A second reading made without seeing
+    the delivery is stronger, once every line of it is delivered and every delivered line of
+    lettering is in it; a line OCR settled for the delivery agrees. ``ids`` are the names the
+    picture was read under, ``read_lines`` the delivered lines read off it. Neither says that
+    what the model wrote about the picture, or how its parts connect, is right.
+    """
+    from app.pipeline.content_coverage import normalized_text
+    from app.pipeline.image_source_review import appears_in
+
+    lettering = [line for line in read_lines if normalized_text(line)]
+    for page in pages:
+        for bid in ids:
+            reading = (page.get("word_image_readings") or {}).get(bid) or {}
+            again = str(reading.get("text") or "")
+            if not reading.get("complete") or reading.get("kind", "transcription") != "transcription":
+                continue
+            settled = [v for v in (page.get("line_adjudications") or {}).get(bid, []) if v.get("verdict") == "delivery"]
+            if (lettering and normalized_text(again)
+                    and all(appears_in(line, delivered) or line in {v.get("reading_line") for v in settled}
+                            for line in again.splitlines() if normalized_text(line))
+                    and all(appears_in(line, again) or any(appears_in(line, v.get("delivered_line") or "")
+                                                           for v in settled) for line in lettering)):
+                return "second_reading"
+    return "page_review"
+
+
 def picture_problems(review, picture_ids, *, new_wording=(), unattributed=True):
     """The hard remarks a review makes about picture blocks; empty when nothing is wrong in them.
 

@@ -70,12 +70,14 @@ Labels you will see in the reading copy:
 
 | Label | Meaning |
 | --- | --- |
-| `[Image content: automatic reading, verified]` | The model's reading of the picture was checked against the source |
+| `[Image content: automatic reading; lettering matches a second reading]` | The picture was read a second time without seeing the first result, and the lettering agrees line by line. What the model wrote about the picture is not covered |
+| `[Image content: automatic reading; no error found against the source page]` | The model compared it with the source page and found nothing wrong; there is no independent evidence |
+| `…; check its connections against the original` | Added to flowcharts, org charts and diagrams: which box leads to which was not checked arrow by arrow |
 | `[Image content: automatic reading, not verified]` | It could not be checked; only lettering read off the picture is kept |
 | Unreadable-region marker | Part of the picture could not be read reliably and is left out instead of guessed |
 | Incomplete-page marker | Part of that source page was not verified |
 
-Traditional Chinese output uses the equivalent labels, such as 〔圖片內容：自動辨識，已核對〕.
+Traditional Chinese output uses the equivalent labels, such as 〔圖片內容：自動辨識；文字與第二次讀圖相符〕.
 
 ## Processing time and limits
 

@@ -6,7 +6,12 @@ from urllib.parse import quote
 from app.models.document_ir import BlockType
 from app.pipeline.delivery import atomic_write_json, atomic_write_jsonl, atomic_write_text
 from app.pipeline.privacy import scrub_transcribed_privacy
-from app.pipeline.review_policy import dependency_closed_subset, picture_content_confirmed, reviewed_block_usable
+from app.pipeline.review_policy import (
+    dependency_closed_subset,
+    picture_content_confirmed,
+    picture_evidence,
+    reviewed_block_usable,
+)
 
 # Picture content is delivered whether or not the source review could confirm
 # it (policy chosen 2026-10-01: enlarged figures now read correctly, while the
@@ -14,12 +19,20 @@ from app.pipeline.review_policy import dependency_closed_subset, picture_content
 # decides which label the content carries, never whether it ships. The label is
 # written only in the reading copy (delivery.md); text a RAG imports stays clean
 # and carries the review as metadata (decided 2026-10-07: a 「未核對」 line inside
-# retrieved text reads oddly).
+# retrieved text reads oddly). A confirmed picture's label names what confirmed it: one word
+# for everything stood on 4 of 29 pictures with a real error (2026-12-22). No check covers how a
+# diagram's parts connect: a flowchart passed with two branches under the wrong law.
 IMAGE_LABELS = {
-    "zh-TW": {"verified": "〔圖片內容：自動辨識，已核對〕", "unverified": "〔圖片內容：自動辨識，未核對〕"},
-    "en": {"verified": "[Image content: automatic reading, verified]",
-           "unverified": "[Image content: automatic reading, not verified]"},
+    "zh-TW": {"second_reading": "〔圖片內容：自動辨識；文字與第二次讀圖相符〕",
+              "page_review": "〔圖片內容：自動辨識；對照原頁複查未發現錯誤〕",
+              "unverified": "〔圖片內容：自動辨識，未核對〕",
+              "connections": "；連線關係請對照原圖"},
+    "en": {"second_reading": "[Image content: automatic reading; lettering matches a second reading]",
+           "page_review": "[Image content: automatic reading; no error found against the source page]",
+           "unverified": "[Image content: automatic reading, not verified]",
+           "connections": "; check its connections against the original"},
 }
+_CONNECTED_TYPES = {"flowchart", "org_chart", "diagram"}
 # Gaps (unreadable regions), invalid evidence and missing context still exclude.
 _UNVERIFIED_PICTURE_REASONS = {"content_or_context_unverified", "source_not_mapped"}
 # A recovered picture's own words about it (image_recovery, image_refinement, a delivery patch's
@@ -281,6 +294,18 @@ def build_automatic_delivery(ir, run_path, config, review_summary, ledger, upstr
     atomic_write_jsonl(outputs / "rag_chunks.jsonl", (c.to_dict() for c in chunks))
     atomic_write_text(outputs / "rag_verified.md", "\n\n".join(c.content for c in chunks))
 
+    checked_by = block_evidence(ir, eligible, pictures, records, pages, rendered, asset_records)
+
+    def picture_label(bid):
+        """What the reading copy says above a picture."""
+        if bid not in pictures or bid not in checked_by and bid not in unverified_pictures:
+            return None
+        label = labels[checked_by.get(bid, "unverified")]
+        kind = (asset_records.get(picture_origin(ir.get_block(bid)) or bid) or {}).get("image_type")
+        if bid in checked_by and kind in _CONNECTED_TYPES:
+            label = label[:-1] + labels["connections"] + label[-1]
+        return label
+
     gaps, reading_copy = [], []
     # A repaired picture is several blocks: one label per run of its pieces with the same status,
     # and one link to its source image (one picture carried 19 labels and 11 links).
@@ -291,9 +316,10 @@ def build_automatic_delivery(ir, run_path, config, review_summary, ledger, upstr
         if excluded:
             continue
         origin = picture_origin(block)
-        status = "verified" if bid in eligible else "unverified" if bid in unverified_pictures else None
-        label = labels[status] if status and bid in pictures and (not origin or labelled != (origin, status)) else None
-        labelled = (origin, status) if origin and status else None
+        label = picture_label(bid)
+        repeated = bool(origin) and labelled == (origin, label)
+        labelled = (origin, label) if origin and label else None
+        label = None if repeated else label
         if bid in eligible:
             reading_copy.append(label + "\n" + text if label else text)
         elif bid in unverified_pictures:
@@ -315,15 +341,15 @@ def build_automatic_delivery(ir, run_path, config, review_summary, ledger, upstr
             # back: rerun 2026-10-16, a contract number, section headings and whole tables were IDs here.
             shown = word_text(block) and bid not in pictures and not block.payload.get("agentic_gap") and text.strip()
             reading_copy.append(marker + "\n" + text if shown else marker)
-            evidence = [dict(i, url=f"/api/runs/{quote(ir.run_id, safe='')}/processing-evidence?path={quote(i['path'], safe='')}")
+            images = [dict(i, url=f"/api/runs/{quote(ir.run_id, safe='')}/processing-evidence?path={quote(i['path'], safe='')}")
                         for index in indices for i in pages.get(index, {}).get("images", [])]
             if (source_image := block.payload.get("agentic_source_image")) and (origin or bid) not in linked:
-                matching = next((i for i in evidence if i["path"] == source_image), None)
+                matching = next((i for i in images if i["path"] == source_image), None)
                 if matching:
                     linked.add(origin or bid)
                     reading_copy.append(f"[來源原圖]({matching['url']})")
             gaps.append({"block_id": bid, "source_pages": indices, "reason": reasons.get(bid, "not_verified"),
-                         "marker": marker, "evidence": evidence,
+                         "marker": marker, "evidence": images,
                          "detail": block.payload.get("agentic_gap", {})})
     represented_pages = {p for record in records.values() for p in record.get("source_pages", [])}
     for index, page in pages.items():
@@ -355,9 +381,10 @@ def build_automatic_delivery(ir, run_path, config, review_summary, ledger, upstr
                                   "image_label": ("verified" if b.block_id in eligible else "unverified"
                                                   if b.block_id in unverified_pictures else None)
                                   if b.block_id in pictures else None,
+                                  "evidence": checked_by.get(b.block_id),
                                   **({"delivered_content": "text_read_from_image"} if b.block_id in read_only else {})}
                                  for b in ir.blocks if not rendered[b.block_id][1]]}, ensure_ascii=False, indent=2)
-    index_image_readings(ir, run_path, renderer, pictures, eligible,
+    index_image_readings(ir, run_path, renderer, pictures, checked_by,
                          [b for b in ir.blocks if not rendered[b.block_id][1]])
     return summary
 
@@ -366,6 +393,35 @@ def word_text(block):
     """A block whose text is Word's own, not a page or picture reading."""
     return block.payload.get("word_source", {}).get("source") == "native_docx" and not block.payload.get(
         "agentic_image_origin") and not block.payload.get("agentic_recovery_tool")
+
+
+def block_evidence(ir, eligible, pictures, records, pages, rendered, asset_records):
+    """What each confirmed block was checked with, by block ID.
+
+    ``source_text``: Word's own text compared with the rendered page, no model involved.
+    ``second_reading`` / ``page_review``: see ``picture_evidence``; a repaired picture is read
+    as one, whatever number of pieces delivers it. Text a model compared is ``page_review`` too.
+    """
+    pieces = {}
+    for bid in sorted(pictures):
+        pieces.setdefault(picture_origin(ir.get_block(bid)) or bid, []).append(bid)
+    evidence = {}
+    for root, ids in pieces.items():
+        lettering = []
+        for bid in ids:
+            payload, record = ir.get_block(bid).payload, asset_records.get(bid) or {}
+            read = record.get("all_text") if record.get("all_text") is not None else payload.get("agentic_read_lines")
+            lettering += [str(line) for line in read] if read is not None else [
+                line.removeprefix("圖片文字：") for line in rendered[bid][0].split("\n")
+                if not _DESCRIPTION_LINE.match(line)]
+        found = picture_evidence([pages.get(index, {}) for bid in ids for index in
+                                  records.get(bid, {}).get("source_pages", [])], {root, *ids},
+                                 "\n".join(rendered[bid][0] for bid in ids), lettering)
+        evidence.update(dict.fromkeys(ids, found))
+    for bid in eligible - evidence.keys():
+        reasons = {pages.get(index, {}).get("reason") for index in records.get(bid, {}).get("source_pages", [])}
+        evidence[bid] = "source_text" if reasons == {"native_word_text_layer_match"} else "page_review"
+    return {bid: found for bid, found in evidence.items() if bid in eligible}
 
 
 def picture_title(language, page):
@@ -506,13 +562,14 @@ def strip_picture_wording(run_path, remaining, delivered_blocks, renderer, marke
     return len(drop)
 
 
-def index_image_readings(ir, run_path, renderer, pictures, eligible, delivered_blocks):
+def index_image_readings(ir, run_path, renderer, pictures, evidence, delivered_blocks):
     """Mark in documents_index.json what is an automatic image reading and whether review confirmed it.
 
     A picture's own document gets content_origin and review_status. Any other document lists
     image_reading_spans: file line ranges whose lines bind to exactly one picture block, so a RAG
-    importer can attach the review to chunks without a label in the text. The index is not part
-    of the delivery digest, so reviewed records stay valid.
+    importer can attach the review to chunks without a label in the text. ``review_evidence`` names
+    what a confirmed picture was checked with. The index is not part of the delivery digest, so
+    reviewed records stay valid.
     """
     from app.pipeline.final_delivery import read_json, read_jsonl
     from app.pipeline.review_sources import DeliveryExcerpts
@@ -524,8 +581,10 @@ def index_image_readings(ir, run_path, renderer, pictures, eligible, delivered_b
     origin = {bid: picture_origin(ir.get_block(bid)) or bid for bid in pictures}
 
     def review(ids):
-        confirmed = [bid in eligible for bid in ids]
-        return "verified" if all(confirmed) else "partially_verified" if any(confirmed) else "unverified"
+        found = [evidence.get(bid) for bid in ids]
+        if not all(found):
+            return {"review_status": "partially_verified" if any(found) else "unverified"}
+        return {"review_status": "verified", "review_evidence": "page_review" if "page_review" in found else found[0]}
     assets = {row.get("asset_id"): row.get("block_id") for row in read_jsonl(outputs / "assets_index.jsonl")}
     excerpts = DeliveryExcerpts(run_path, delivered_blocks)
     excerpts._bind(delivered_blocks, renderer)
@@ -534,8 +593,9 @@ def index_image_readings(ir, run_path, renderer, pictures, eligible, delivered_b
         entry.pop("image_reading_spans", None)
         picture = assets.get(entry.get("document_id"))
         if picture in origin.values():
+            entry.pop("review_evidence", None)
             entry.update(content_origin="image_reading",
-                         review_status=review([bid for bid, root in origin.items() if root == picture]))
+                         **review([bid for bid, root in origin.items() if root == picture]))
             continue
         name = "documents/" + Path(str(entry.get("file") or "")).name
         spans = []
@@ -546,13 +606,12 @@ def index_image_readings(ir, run_path, renderer, pictures, eligible, delivered_b
             if paragraph["binding"] not in exact or len(owners) != 1 or owners[0] not in origin:
                 spans.append(None)  # any other line ends a span
                 continue
-            status = "verified" if owners[0] in eligible else "unverified"
+            found = {"block_id": origin[owners[0]], **review(owners)}
             last = spans[-1] if spans else None
-            if last and last["block_id"] == origin[owners[0]] and last["review_status"] == status:
+            if last and found == {key: value for key, value in last.items() if not key.endswith("_line")}:
                 last["end_line"] = paragraph["line"]
             else:
-                spans.append({"block_id": origin[owners[0]], "review_status": status,
-                              "start_line": paragraph["line"], "end_line": paragraph["line"]})
+                spans.append({**found, "start_line": paragraph["line"], "end_line": paragraph["line"]})
         if spans := [span for span in spans if span]:
             entry["image_reading_spans"] = spans
     atomic_write_json(outputs / "documents_index.json", index, ensure_ascii=False, indent=2)

@@ -75,6 +75,7 @@ from app.pipeline.structured_rag import (
     plan_document,
     write_structured_rag_outputs,
 )
+from app.pipeline.translated_address import drop_made_up_addresses
 from app.pipeline.zh_text import fix_mainland_vocab, to_taiwan_traditional
 
 __all__ = [
@@ -171,6 +172,11 @@ def _salvage_visual_jsonish_text(text: str) -> dict[str, Any]:
 
 
 def coerce_visual_vlm_output(output: dict[str, Any]) -> dict[str, Any]:
+    """Figure output as VLM fields, without the Chinese addresses its description made up."""
+    return drop_made_up_addresses(_merge_visual_json(output))
+
+
+def _merge_visual_json(output: dict[str, Any]) -> dict[str, Any]:
     """Merge JSON-encoded or JSON-like figure output back into VLM fields."""
     result = dict(output or {})
     candidates = [result.get("structured_content"), result.get("semantic_caption")]

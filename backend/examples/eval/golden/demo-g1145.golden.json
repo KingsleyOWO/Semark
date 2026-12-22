@@ -1,0 +1,22 @@
+{
+  "doc": {
+    "name": "USCIS Form G-1145",
+    "source_pdf": "/data/golden/en-g1145-01.pdf",
+    "notes": "Public demo examples/demos/en-g1145-01. The form marks no field as required and says the information is voluntary."
+  },
+  "expectations": {
+    "must_include": [],
+    "must_not_include": [
+      "來源抽取文字",
+      "<table",
+      "$\\square$",
+      "(required,",
+      "(situational,",
+      "必填"
+    ],
+    "fact_tokens": [],
+    "min_chunk_count": 1,
+    "max_chunk_tokens": null,
+    "transcript_file": "demo-g1145.txt"
+  }
+}

@@ -16,9 +16,12 @@ means.
 from __future__ import annotations
 
 import json
+import re
+import unicodedata
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.pipeline.repair_guard import _compact, _normalize, _token_survives
@@ -30,6 +33,8 @@ __all__ = [
     "GoldenManifest",
     "ChunkStats",
     "QualityGateSummary",
+    "TranscriptScore",
+    "EdgeScore",
     "GoldenReport",
     "load_manifest",
     "score_run",
@@ -69,6 +74,13 @@ class GoldenExpectations(BaseModel):
     fact_tokens: list[str] = Field(default_factory=list)
     min_chunk_count: int = 0
     max_chunk_tokens: int | None = None
+    # Every line of the source, typed by hand. ``transcript_file`` names a text
+    # file next to the manifest; its ``#`` lines are page marks, not content.
+    transcript: list[str] = Field(default_factory=list)
+    transcript_file: str | None = None
+    # A diagram's own arrows, as (from, to), and arrows it does not have.
+    required_edges: list[tuple[str, str]] = Field(default_factory=list)
+    forbidden_edges: list[tuple[str, str]] = Field(default_factory=list)
 
 
 class GoldenManifest(BaseModel):
@@ -101,6 +113,25 @@ class QualityGateSummary(BaseModel):
     score: float | None = None
 
 
+class TranscriptScore(BaseModel):
+    """Character errors of the delivered documents against the typed source."""
+
+    lines: int = 0
+    exact_lines: int = 0
+    total_chars: int = 0
+    char_errors: int = 0
+    damaged: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class EdgeScore(BaseModel):
+    """Which of a diagram's arrows the delivered paths carry."""
+
+    required: int = 0
+    found: int = 0
+    missing: list[list[str]] = Field(default_factory=list)
+    forbidden_present: list[list[str]] = Field(default_factory=list)
+
+
 class GoldenReport(BaseModel):
     """Scored comparison of one run against one golden manifest."""
 
@@ -115,6 +146,8 @@ class GoldenReport(BaseModel):
     must_include_rate: float
     missing_must_include: list[str]
     must_not_include_violations: list[str]
+    transcript: TranscriptScore = Field(default_factory=TranscriptScore)
+    edges: EdgeScore = Field(default_factory=EdgeScore)
     chunks: ChunkStats
     quality_gate: QualityGateSummary
 
@@ -125,8 +158,17 @@ class GoldenReport(BaseModel):
 def load_manifest(path: Path | str) -> GoldenManifest:
     """Load and validate a golden manifest JSON file."""
 
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    return GoldenManifest.model_validate(data)
+    path = Path(path)
+    manifest = GoldenManifest.model_validate(json.loads(path.read_text(encoding="utf-8")))
+    expectations = manifest.expectations
+    if expectations.transcript_file:
+        typed = (path.parent / expectations.transcript_file).read_text(encoding="utf-8")
+        expectations.transcript += [
+            line.strip()
+            for line in typed.splitlines()
+            if line.strip() and not line.startswith("#")
+        ]
+    return manifest
 
 
 def _read_text(path: Path) -> str:
@@ -148,6 +190,87 @@ def _semantic_corpus(outputs_dir: Path) -> str:
         for doc_path in sorted(documents_dir.glob("*.md")):
             parts.append(_read_text(doc_path))
     return _FILE_BOUNDARY.join(parts)
+
+
+_TYPOGRAPHY = str.maketrans({"“": '"', "”": '"', "’": "'", "‘": "'", "–": "-", "—": "-"})
+_MARKDOWN_AND_SPACE = re.compile(r"[\s*`>#•·]")
+
+
+def _characters(text: str) -> str:
+    """The characters that carry content: no spacing, Markdown marks or width."""
+
+    text = unicodedata.normalize("NFKC", text).translate(_TYPOGRAPHY)
+    return _MARKDOWN_AND_SPACE.sub("", text)
+
+
+def _substring_distance(pattern: str, text: str) -> int:
+    """Fewest edits that turn ``pattern`` into some stretch of ``text``."""
+
+    if not pattern or not text:
+        return len(pattern)
+    codes = np.frombuffer(text.encode("utf-32-le"), dtype=np.uint32)
+    index = np.arange(len(text) + 1)
+    previous = np.zeros(len(text) + 1, dtype=np.int64)
+    for row, char in enumerate(pattern, 1):
+        current = np.empty_like(previous)
+        current[0] = row
+        current[1:] = np.minimum(previous[:-1] + (codes != ord(char)), previous[1:] + 1)
+        # A run of insertions costs its length: carry the best start forward.
+        previous = np.minimum.accumulate(current - index) + index
+    return min(int(previous.min()), len(pattern))
+
+
+def _transcript_score(lines: list[str], documents: list[str]) -> TranscriptScore:
+    delivered = [_characters(text) for text in documents]
+    score = TranscriptScore(lines=len(lines))
+    for line in lines:
+        wanted = _characters(line)
+        score.total_chars += len(wanted)
+        if any(wanted in text for text in delivered):
+            score.exact_lines += 1
+            continue
+        errors = min(
+            (_substring_distance(wanted, text) for text in delivered), default=len(wanted)
+        )
+        score.char_errors += errors
+        score.damaged.append({"line": line, "errors": errors})
+    return score
+
+
+_PATH_SEPARATOR = re.compile(r"\s*(?:→|->|(?<!^)\s>\s)\s*")
+_PARENTHETICAL = re.compile(r"[（(][^（）()]*(?:[（(][^（）()]*[）)][^（）()]*)*[）)]")
+
+
+def _edge_node(text: str) -> str:
+    return _characters(_PARENTHETICAL.sub("", text)).strip("-:：")
+
+
+def _delivered_edges(documents: list[str]) -> set[tuple[str, str]]:
+    edges: set[tuple[str, str]] = set()
+    for text in documents:
+        for line in text.splitlines():
+            nodes = [_edge_node(part) for part in _PATH_SEPARATOR.split(line.strip())]
+            edges.update(zip(nodes, nodes[1:]))
+    return edges
+
+
+def _edge_score(expectations: GoldenExpectations, documents: list[str]) -> EdgeScore:
+    delivered = _delivered_edges(documents)
+
+    def carried(edge: tuple[str, str]) -> bool:
+        return (_edge_node(edge[0]), _edge_node(edge[1])) in delivered
+
+    missing = [list(edge) for edge in expectations.required_edges if not carried(edge)]
+    return EdgeScore(
+        required=len(expectations.required_edges),
+        found=len(expectations.required_edges) - len(missing),
+        missing=missing,
+        forbidden_present=[list(e) for e in expectations.forbidden_edges if carried(e)],
+    )
+
+
+def _delivered_documents(outputs_dir: Path) -> list[str]:
+    return [_read_text(path) for path in sorted((outputs_dir / "documents").glob("*.md"))]
 
 
 def _corpus_contains(needle: str, corpus_normalized: str, corpus_compact: str) -> bool:
@@ -252,6 +375,8 @@ def score_run(manifest: GoldenManifest, outputs_dir: Path | str) -> GoldenReport
         if _corpus_contains(text, corpus_normalized, corpus_compact)
     ]
 
+    documents = _delivered_documents(outputs)
+
     return GoldenReport(
         doc_name=manifest.doc.name,
         outputs_dir=str(outputs),
@@ -266,6 +391,8 @@ def score_run(manifest: GoldenManifest, outputs_dir: Path | str) -> GoldenReport
         ),
         missing_must_include=missing_must_include,
         must_not_include_violations=violations,
+        transcript=_transcript_score(expectations.transcript, documents),
+        edges=_edge_score(expectations, documents),
         chunks=_chunk_stats(outputs, expectations),
         quality_gate=_quality_gate_summary(outputs),
     )
@@ -292,6 +419,13 @@ def compare_runs(
             len(report_b.must_not_include_violations)
             - len(report_a.must_not_include_violations)
         ),
+        "transcript_char_errors": (
+            report_b.transcript.char_errors - report_a.transcript.char_errors
+        ),
+        "edges_found": report_b.edges.found - report_a.edges.found,
+        "forbidden_edges": (
+            len(report_b.edges.forbidden_present) - len(report_a.edges.forbidden_present)
+        ),
         "chunk_count": report_b.chunks.count - report_a.chunks.count,
         "max_chunk_tokens": report_b.chunks.max_tokens - report_a.chunks.max_tokens,
         "avg_chunk_tokens": round(report_b.chunks.avg_tokens - report_a.chunks.avg_tokens, 1),
@@ -312,6 +446,21 @@ def compare_runs(
 
 def _format_ratio(found: int, total: int, rate: float) -> str:
     return f"{found}/{total} ({rate:.1%})" if total else "n/a (none declared)"
+
+
+def _source_rows(report: GoldenReport) -> list[str]:
+    rows = []
+    typed, edges = report.transcript, report.edges
+    if typed.lines:
+        rows.append(f"| transcript lines | {typed.exact_lines}/{typed.lines} |")
+        rate = typed.char_errors / typed.total_chars if typed.total_chars else 0.0
+        rows.append(
+            f"| transcript character errors | {typed.char_errors}/{typed.total_chars} ({rate:.2%}) |"
+        )
+    if edges.required or edges.forbidden_present:
+        rows.append(f"| diagram edges | {edges.found}/{edges.required} |")
+        rows.append(f"| edges not in the source | {len(edges.forbidden_present)} |")
+    return rows
 
 
 def render_markdown(report: GoldenReport) -> str:
@@ -338,6 +487,7 @@ def render_markdown(report: GoldenReport) -> str:
         f"| fact recall | {_format_ratio(report.fact_tokens_found, report.fact_token_count, report.fact_recall)} |",
         f"| must_include | {_format_ratio(report.must_include_found, report.must_include_count, report.must_include_rate)} |",
         f"| must_not_include violations | {len(report.must_not_include_violations)} |",
+        *_source_rows(report),
         f"| chunks | {chunks.count} ({chunks.chunks_file or 'no chunk file'}) |",
         f"| min chunk count ok | {'yes' if chunks.min_chunk_count_ok else 'no'} |",
         f"| max chunk tokens | {max_tokens_value} |",
@@ -351,6 +501,14 @@ def render_markdown(report: GoldenReport) -> str:
         lines += ["", "missing must_include: " + "、".join(report.missing_must_include)]
     if report.must_not_include_violations:
         lines += ["", "violations: " + "、".join(report.must_not_include_violations)]
+    if report.transcript.damaged:
+        lines += ["", "damaged or absent source lines:"]
+        lines += [f"- {item['errors']}: {item['line']}" for item in report.transcript.damaged]
+    if report.edges.missing:
+        lines += ["", "missing edges: " + "、".join(" → ".join(e) for e in report.edges.missing)]
+    if report.edges.forbidden_present:
+        wrong = "、".join(" → ".join(e) for e in report.edges.forbidden_present)
+        lines += ["", "edges the source does not have: " + wrong]
     lines.append("")
     return "\n".join(lines)
 
@@ -383,6 +541,24 @@ def render_comparison_markdown(comparison: dict[str, Any]) -> str:
             len(report_a["must_not_include_violations"]),
             len(report_b["must_not_include_violations"]),
             delta["must_not_include_violations"],
+        ),
+        (
+            "transcript character errors",
+            report_a["transcript"]["char_errors"],
+            report_b["transcript"]["char_errors"],
+            delta["transcript_char_errors"],
+        ),
+        (
+            "diagram edges",
+            report_a["edges"]["found"],
+            report_b["edges"]["found"],
+            delta["edges_found"],
+        ),
+        (
+            "edges not in the source",
+            len(report_a["edges"]["forbidden_present"]),
+            len(report_b["edges"]["forbidden_present"]),
+            delta["forbidden_edges"],
         ),
         ("chunk count", report_a["chunks"]["count"], report_b["chunks"]["count"], delta["chunk_count"]),
         (

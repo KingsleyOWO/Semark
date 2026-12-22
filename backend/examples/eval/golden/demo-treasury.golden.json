@@ -1,0 +1,19 @@
+{
+  "doc": {
+    "name": "國庫繳款書操作說明",
+    "source_pdf": "/data/golden/zh-screenshot-guide-01.pdf",
+    "notes": "Public demo examples/demos/zh-screenshot-guide-01. Transcript typed from the enlarged source pages, one reader."
+  },
+  "expectations": {
+    "must_include": [],
+    "must_not_include": [
+      "來源抽取文字",
+      "<table",
+      "$\\square$"
+    ],
+    "fact_tokens": [],
+    "min_chunk_count": 1,
+    "max_chunk_tokens": null,
+    "transcript_file": "demo-treasury.txt"
+  }
+}

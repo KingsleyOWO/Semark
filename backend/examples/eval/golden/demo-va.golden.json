@@ -1,0 +1,19 @@
+{
+  "doc": {
+    "name": "VA Customer Engagement Portal guide",
+    "source_pdf": "/data/golden/en-screenshot-guide-01.pdf",
+    "notes": "Public demo examples/demos/en-screenshot-guide-01."
+  },
+  "expectations": {
+    "must_include": [],
+    "must_not_include": [
+      "來源抽取文字",
+      "<table",
+      "$\\square$"
+    ],
+    "fact_tokens": [],
+    "min_chunk_count": 1,
+    "max_chunk_tokens": null,
+    "transcript_file": "demo-va.txt"
+  }
+}

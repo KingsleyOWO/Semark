@@ -55,6 +55,27 @@ step after the lexical smoke runner is to add an embedding-backed retrieval
 runner with the production embedding stack, then score top-k chunk and asset
 recall.
 
+## Golden Documents
+
+`examples/eval/golden/*.golden.json` states what a good run of one document
+holds. The four `demo-*` manifests cover the public demos and carry the source
+itself, typed by hand:
+
+- `transcript_file` lists every source line. The score is the number of lines
+  delivered exactly and the number of character edits needed for the rest,
+  measured on `documents/*.md` with spacing and Markdown marks ignored.
+- `required_edges` and `forbidden_edges` are a diagram's own arrows and the ones
+  it does not have. A delivered path such as `A > B > C` carries A→B and B→C.
+
+```bash
+python -m app.eval.runner golden \
+  --manifest examples/eval/golden/demo-flowchart.golden.json \
+  --run-dir <run>/outputs --baseline-dir <earlier run>/outputs
+```
+
+Ground truth typed from private documents belongs in the ignored
+`workspace/` tree or `examples/eval/golden/local/`, never here.
+
 ## Acceptance Gate
 
 A parser/model candidate should not replace the current MinerU path unless it

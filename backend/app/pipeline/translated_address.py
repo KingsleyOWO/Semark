@@ -1,10 +1,10 @@
 """Chinese addresses a model made out of printed English ones.
 
-The model describes an English certificate in Chinese and turns 「Xinhai Road」 back into a road
-name. Of eight such sentences in a 44-report batch three named the wrong road or district, beside
+The model describes an English certificate in Chinese and turns a romanized road back into a Chinese
+one. Of eight such sentences in a 44-report batch three named the wrong road or district, beside
 transcriptions that were right (2026-12-22). The printed address is delivered with the lines read
 off the picture, so the invented one is taken out. Other translated words stay: in 45 sentences
-read by hand they were right, and a Chinese question finds an English picture through them.
+read by hand nearly all were right, and a Chinese question finds an English picture through them.
 """
 import re
 

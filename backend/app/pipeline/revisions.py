@@ -7,7 +7,7 @@ from pathlib import Path
 
 from app.pipeline.delivery import atomic_write_json
 
-PIPELINE_REVISION = "delivery-v20.32-latin-form-cues-are-words-20261022.1"
+PIPELINE_REVISION = "delivery-v20.33-source-checked-and-evidence-named-20261222.1"
 
 
 def execution_fingerprint(config: dict, source_sha: str) -> str:

@@ -81,8 +81,9 @@ def _embedded_image(block, cache, directory):
 
 
 def _isolate_word_picture(source, image_sha, output):
-    from app.adapters.word_package import open_word
     from docx.oxml.ns import qn
+
+    from app.adapters.word_package import open_word
 
     document = open_word(source)
     selected = None

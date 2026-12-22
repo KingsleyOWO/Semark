@@ -93,6 +93,10 @@ def preserve_document_content(ir: DocumentIR, run_path: Path, config: PipelineCo
     additions = [f"\n\n## {heading}\n"]
     delivered = [path.read_text(encoding="utf-8") for path in files]
     for block, text in missing:
+        # An earlier addition may have carried this block too: every line, whole.
+        now = TextCoverage(delivered)
+        if now.covers(text) and all(now.has_line(line) for line in text.split("\n")):
+            continue
         additions.append(f"<!-- source-block:{block.block_id} -->\n{missing_part(text, delivered)}\n")
         delivered.append(additions[-1])
     atomic_write_text(main, main.read_text(encoding="utf-8") + "\n".join(additions))
@@ -109,10 +113,12 @@ def finalize_delivery(ir: DocumentIR, run_path: Path, config: PipelineConfig) ->
     chunk_coverage = TextCoverage(str(c.get("content") or "") for c in chunks)
     ledger = []
     for block, text, reason in expected_blocks(ir, outputs, config):
+        in_documents = bool(reason) or doc_coverage.covers(text)
         ledger.append({
             "block_id": block.block_id, "page_idx": block.page_idx,
             "type": block.type.value, "excluded_reason": reason or None,
-            "documents": bool(reason) or doc_coverage.covers(text),
+            "documents": in_documents,
+            **({} if in_documents else {"missing_lines": doc_coverage.missing_lines(text)}),
             "chunks": None if not config.package.generate_chunks else bool(reason) or chunk_coverage.covers(text),
             "privacy_policy": config.package.scrub_private_info,
         })

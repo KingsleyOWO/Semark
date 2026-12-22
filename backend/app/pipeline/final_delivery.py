@@ -103,7 +103,14 @@ def preserve_document_content(ir: DocumentIR, run_path: Path, config: PipelineCo
     return len(missing)
 
 
-def finalize_delivery(ir: DocumentIR, run_path: Path, config: PipelineConfig) -> dict:
+def _word_file(ir: DocumentIR) -> Path | None:
+    from app.config import settings
+
+    stored = settings.get_doc_path(ir.doc_id) / "source" / "original.docx"
+    return next((path for path in (stored, Path(ir.source.path)) if path.is_file()), None)
+
+
+def finalize_delivery(ir: DocumentIR, run_path: Path, config: PipelineConfig, source_path: Path | None = None) -> dict:
     """No source.md/IR text is allowed to masquerade as delivered evidence."""
     set_privacy_scrub_enabled(config.package.scrub_private_info)
     outputs = run_path / "outputs"
@@ -132,6 +139,15 @@ def finalize_delivery(ir: DocumentIR, run_path: Path, config: PipelineConfig) ->
     if missing_chunks:
         issues.append({"code": "final_chunks_missing_content", "severity": "high",
                        "message": "Final chunks omit source blocks.", "block_ids": missing_chunks})
+    word_source = None
+    if ir.source.ext.lower().lstrip(".") == "docx" and (source_path := source_path or _word_file(ir)):
+        from app.pipeline.word_source_check import check_word_source
+
+        word_source = check_word_source(source_path, [path.read_text(encoding="utf-8") for path in docs])
+        if absent := word_source.get("missing"):
+            issues.append({"code": "final_source_text_missing", "severity": "high",
+                           "message": "The Word file has text that no delivered document holds.",
+                           "evidence": {"count": len(absent), "texts": [item["text"] for item in absent[:50]]}})
     if config.package.generate_chunks and (not chunks or len(set(ids)) != len(ids)):
         issues.append({"code": "final_chunks_invalid", "severity": "high",
                        "message": "Final chunks are empty or contain duplicate IDs."})
@@ -186,9 +202,12 @@ def finalize_delivery(ir: DocumentIR, run_path: Path, config: PipelineConfig) ->
     stats["final_coverage"] = {
         "expected_blocks": len([r for r in ledger if not r["excluded_reason"]]),
         "missing_documents": len(missing_documents), "missing_chunks": len(missing_chunks),
+        **({"missing_source_texts": len(word_source["missing"])} if word_source and word_source["checked"] else {}),
     }
     gate.setdefault("score", 1.0 if not issues else 0.0)
-    atomic_write_json(outputs / "coverage.json", {"schema_version": 1, "blocks": ledger}, ensure_ascii=False, indent=2)
+    atomic_write_json(outputs / "coverage.json", {
+        "schema_version": 1, "blocks": ledger, **({"word_source": word_source} if word_source else {}),
+    }, ensure_ascii=False, indent=2)
     atomic_write_json(outputs / "quality_gate.json", gate, ensure_ascii=False, indent=2)
     revision = run_path.name
     result = {

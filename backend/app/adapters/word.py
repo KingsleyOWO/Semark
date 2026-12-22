@@ -21,6 +21,7 @@ from docx.table import Table, _Cell
 from docx.text.paragraph import Paragraph
 
 from app.adapters.metafile import metafile_bitmap
+from app.adapters.word_drawings import Chart, drawings
 from app.adapters.word_package import XML_PARSER, readable_package
 from app.adapters.word_revisions import accept_tracked_changes
 
@@ -79,6 +80,8 @@ def _parse_word_document(input_path: Path, output_dir: Path) -> WordParseResult:
     paragraph_count = 0
     table_count = 0
     image_count = 0
+    chart_count = diagram_count = 0
+    unread_drawings: list[str] = []
     recent_texts: list[str] = []
     exported_images: dict[str, _ImageExport] = {}
 
@@ -121,6 +124,33 @@ def _parse_word_document(input_path: Path, output_dir: Path) -> WordParseResult:
             markdown_lines.extend([f"{label}：{text}", ""])
             paragraph_count += 1
 
+    def append_drawings(element, block_idx):
+        """Charts as tables, SmartArt as text, after the block that holds them."""
+        nonlocal chart_count, diagram_count, paragraph_count
+        found, unread = drawings(element, document.part)
+        unread_drawings.extend(unread)
+        for drawing in found:
+            base = {"page_idx": 0, "bbox": [0, 0, 0, 0]}
+            metadata = {"source": "native_docx", "block_index": block_idx}
+            if isinstance(drawing, Chart):
+                chart_count += 1
+                caption = drawing.title or f"Word 圖表 {chart_count}"
+                footnote = ["座標軸：" + "、".join(drawing.axes)] if drawing.axes else []
+                content_items.append({
+                    "type": "table", "table_caption": caption, "table_body": drawing.html(),
+                    "table_footnote": footnote, **base,
+                    "metadata": {**metadata, "chart": True, "row_count": len(drawing.rows),
+                                 "column_count": len(drawing.rows[0])},
+                })
+                markdown_lines.extend([f"**{caption}**", "", drawing.html(), "", *footnote, ""])
+                continue
+            diagram_count += 1
+            for line in drawing.lines:
+                content_items.append({"type": "text", "text": line, "text_level": 0, **base,
+                                      "metadata": {**metadata, "diagram": True}})
+                markdown_lines.extend([line, ""])
+                paragraph_count += 1
+
     for block_idx, block in enumerate(_iter_block_items(document)):
         if isinstance(block, Paragraph):
             text = _paragraph_text(block)
@@ -157,6 +187,7 @@ def _parse_word_document(input_path: Path, output_dir: Path) -> WordParseResult:
 
             for rel_id in _paragraph_image_rel_ids(block):
                 append_image(rel_id, block_idx)
+            append_drawings(block._p, block_idx)
             append_notes(block._p, block_idx)
             continue
 
@@ -165,6 +196,7 @@ def _parse_word_document(input_path: Path, output_dir: Path) -> WordParseResult:
             rows = _table_rows(block)
             pictures = list(_table_image_refs(block))
             if not rows and not pictures:
+                append_drawings(block._tbl, block_idx)
                 continue
 
             table_count += 1
@@ -198,6 +230,7 @@ def _parse_word_document(input_path: Path, output_dir: Path) -> WordParseResult:
                 append_image(rel_id, block_idx, label, parent_content_index=table_content_index,
                              table_caption=caption, cell_path=cell_path, row_label=row_label,
                              caption_is_context=True)
+            append_drawings(block._tbl, block_idx)
             append_notes(block._tbl, block_idx)
 
     if not content_items:
@@ -228,7 +261,10 @@ def _parse_word_document(input_path: Path, output_dir: Path) -> WordParseResult:
             "paragraph_count": paragraph_count,
             "table_count": table_count,
             "image_count": image_count,
+            "chart_count": chart_count,
+            "diagram_count": diagram_count,
             "damaged_pictures": damaged_pictures,
+            "unread_drawings": unread_drawings,
         },
     )
 

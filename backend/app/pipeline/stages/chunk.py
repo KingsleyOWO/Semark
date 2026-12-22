@@ -481,29 +481,29 @@ class ChunkStage:
         (up to max_tokens per merged section), and never leave a heading-only
         section (title without body) to be emitted as its own chunk.
         """
-        merged: list[_Section] = []
-
+        # A bare title attaches to what follows it before anything else is merged, or
+        # a small section in front would take it. The follower's heading path already
+        # includes the title via the heading stack.
+        titled: list[_Section] = []
         for section in sections:
-            if merged:
-                previous = merged[-1]
-                if previous.heading_only:
-                    # A bare title always attaches to what follows it; adopt
-                    # the follower's heading path (it already includes the
-                    # title via the heading stack).
-                    merged[-1] = self._merge_sections(
-                        previous, section, heading_path=section.heading_path
-                    )
-                    continue
-                if (
-                    previous.mergeable
-                    and section.mergeable
-                    and previous.tokens + section.tokens <= max_tokens
-                ):
-                    merged[-1] = self._merge_sections(
-                        previous, section, heading_path=previous.heading_path
-                    )
-                    continue
-            merged.append(section)
+            if titled and titled[-1].heading_only:
+                titled[-1] = self._merge_sections(titled[-1], section, heading_path=section.heading_path)
+            else:
+                titled.append(section)
+
+        merged: list[_Section] = []
+        for section in titled:
+            previous = merged[-1] if merged else None
+            if (
+                previous
+                and previous.mergeable
+                and section.mergeable
+                and not section.heading_only
+                and previous.tokens + section.tokens <= max_tokens
+            ):
+                merged[-1] = self._merge_sections(previous, section, heading_path=previous.heading_path)
+            else:
+                merged.append(section)
 
         # A trailing bare title has nothing following it; fold it backward.
         if len(merged) >= 2 and merged[-1].heading_only:
@@ -549,7 +549,16 @@ class ChunkStage:
         for block in blocks:
             block_tokens = estimate_tokens(self._block_to_text(block))
 
-            if current_length + block_tokens > max_tokens and current_blocks:
+            # Titles at the cut go with the text they head, not with the text before them;
+            # a block without text goes along, or a chunk would hold nothing else.
+            titles: list[Block] = []
+            full = bool(block_tokens) and current_length + block_tokens > max_tokens
+            if full:
+                while current_blocks and (self._section_is_heading_only(current_blocks[-1:])
+                                          or not self._block_to_text(current_blocks[-1]).strip()):
+                    titles.insert(0, current_blocks.pop())
+
+            if full and current_blocks:
                 # Create chunk with current blocks
                 chunk = self._create_chunk(
                     chunk_id=f"c{chunk_idx:06d}",
@@ -568,12 +577,12 @@ class ChunkStage:
                 overlap_blocks = self._get_overlap_blocks(
                     current_blocks, overlap_tokens
                 )
-                current_blocks = overlap_blocks + [block]
+                current_blocks = overlap_blocks + titles + [block]
                 current_length = sum(
                     estimate_tokens(self._block_to_text(b)) for b in current_blocks
                 )
             else:
-                current_blocks.append(block)
+                current_blocks += [*titles, block]
                 current_length += block_tokens
 
         # Final chunk

@@ -264,11 +264,12 @@ class RegionModel:
         kwargs = {
             "model": self.adapter.config.model,
             "messages": [{"role": "system", "content": rules}, {"role": "user", "content": content}],
-            "temperature": 0, "max_tokens": limit,
+            "temperature": 0, "max_tokens": limit + self.adapter.thinking_room,
         }
         if self.adapter.config.api_mode == VLMApiMode.OLLAMA:
             kwargs["extra_body"] = {"reasoning_effort": "none"}
         response = await self.adapter.client.chat.completions.create(**kwargs)
+        self.adapter.note_thinking(response)
         raw = self.adapter._message_text(response.choices[0].message)
         tokens = int(getattr(getattr(response, "usage", None), "total_tokens", 0) or 0)
         finish = response.choices[0].finish_reason

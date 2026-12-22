@@ -52,6 +52,11 @@ VLM_MIN_IMAGE_SIDE = 32
 FIGURE_MAX_UPSCALE = 6.0
 FIGURE_KINDS = frozenset({"figure_caption", "figure_description"})
 
+# Added to every output limit once a server is seen to return thinking, which counts against the
+# limit. Mistral 5 Nano always thinks: 1,200-2,100 tokens a picture at low effort (2026-12-22).
+# On Ollama thinking is switched off by the calls that need it off, so limits there stay as set.
+THINKING_ROOM_TOKENS = 4096
+
 # ===================== Pydantic Schema Models =====================
 
 
@@ -772,6 +777,16 @@ class VLMAdapter:
             max_retries=0,
         )
         self._probe_cache: ProbeResult | None = None
+        self.thinking_room = 0
+
+    def note_thinking(self, response: Any) -> None:
+        """Give later calls room for thinking when this server returns it with its answers."""
+        message = response.choices[0].message
+        extra = getattr(message, "model_extra", None) or {}
+        if self.config.api_mode != VLMApiMode.OLLAMA and any(
+            getattr(message, name, None) or extra.get(name) for name in ("reasoning_content", "reasoning", "thinking")
+        ):
+            self.thinking_room = THINKING_ROOM_TOKENS
 
     @staticmethod
     def compute_config_hash(config: VLMConfig) -> str:
@@ -1067,6 +1082,8 @@ class VLMAdapter:
         """Call the chat API with two recovery paths that keep quality failures loud:
         providers that reject the JSON-schema constraint get one unconstrained retry,
         and length-truncated replies get one retry with a doubled token budget."""
+        limit = api_kwargs["max_tokens"]
+        api_kwargs["max_tokens"] = limit + self.thinking_room
         try:
             response = await self.client.chat.completions.create(**api_kwargs)
         except Exception:
@@ -1081,9 +1098,10 @@ class VLMAdapter:
             api_kwargs.pop("response_format", None)
             response = await self.client.chat.completions.create(**api_kwargs)
 
+        self.note_thinking(response)
         if self._finish_reason(response) == "length":
             api_kwargs["max_tokens"] = min(
-                api_kwargs["max_tokens"] * 2, self.TRUNCATION_RETRY_MAX_TOKENS
+                max(api_kwargs["max_tokens"] * 2, limit + self.thinking_room), self.TRUNCATION_RETRY_MAX_TOKENS
             )
             response = await self.client.chat.completions.create(**api_kwargs)
         return response
@@ -1277,6 +1295,8 @@ class VLMAdapter:
                         except Exception:
                             retry_response = None  # keep the salvaged output below
                     else:
+                        if self.thinking_room:
+                            retry_kwargs["max_tokens"] = self._max_tokens_for_kind(kind)
                         retry_response = await self._create_with_recovery(retry_kwargs)
                     if retry_response is not None:
                         retry_raw = self._message_text(retry_response.choices[0].message)

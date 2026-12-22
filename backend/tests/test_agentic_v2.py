@@ -154,6 +154,7 @@ async def test_truncated_response_counts_tokens_and_informs_retry(tmp_path):
         _message_text=lambda _: '{"action":',
         _extract_json_payload=lambda v: v,
         _encode_image_as_data_uri=lambda _: "data:image/png;base64,",
+        thinking_room=0, note_thinking=lambda _: None,
     )
     model = RegionModel(adapter, 4096)
     ir = schedule(tmp_path)

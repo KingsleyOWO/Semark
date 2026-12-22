@@ -49,7 +49,7 @@ async def test_the_production_model_client_ignores_copied_request_fields():
         client=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=SimpleNamespace(
             choices=[SimpleNamespace(message=object(), finish_reason='stop')], usage=SimpleNamespace(total_tokens=10)))))),
         _message_text=lambda _: answer, _extract_json_payload=lambda v: v,
-        _encode_image_as_data_uri=lambda _: 'data:image/png;base64,')
+        _encode_image_as_data_uri=lambda _: 'data:image/png;base64,', thinking_room=0, note_thinking=lambda _: None)
 
     data, _ = await RegionModel(adapter, 4096).query('verify_image_parts', request, None, ImageParts)
 

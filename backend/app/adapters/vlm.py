@@ -1085,16 +1085,14 @@ class VLMAdapter:
         api_kwargs["max_tokens"] = limit + self.thinking_room
         try:
             response = await self.client.chat.completions.create(**api_kwargs)
-        except Exception:
-            if "response_format" not in api_kwargs:
+        except Exception as exc:
+            refused = "extra_body" if "reasoning_effort" in str(exc) else "response_format"
+            if refused not in api_kwargs:
                 raise
             import logging
 
-            logging.warning(
-                "VLM provider rejected response_format for %s; retrying unconstrained",
-                api_kwargs.get("model"),
-            )
-            api_kwargs.pop("response_format", None)
+            logging.warning("VLM provider rejected %s for %s; retrying without it", refused, api_kwargs.get("model"))
+            api_kwargs.pop(refused)
             response = await self.client.chat.completions.create(**api_kwargs)
 
         self.note_thinking(response)
@@ -1247,6 +1245,9 @@ class VLMAdapter:
                 "top_p": self.config.decode_params.top_p,
                 "max_tokens": self._max_tokens_for_kind(kind),
             }
+            if self.config.api_mode == VLMApiMode.OLLAMA:
+                # Like the review calls. Other servers may reject the field.
+                api_kwargs["extra_body"] = {"reasoning_effort": "none"}
 
             # Add JSON schema constraint if enabled and schema exists
             schema_class = OUTPUT_SCHEMAS.get(kind)
@@ -1284,7 +1285,8 @@ class VLMAdapter:
             # plain resample (and still skip it after a length truncation).
             if self._is_parse_failure(output):
                 ollama_no_think = self.config.api_mode == VLMApiMode.OLLAMA
-                if ollama_no_think or self._finish_reason(response) != "length":
+                # A server that refused the switch would only replay the same failure.
+                if "extra_body" in api_kwargs if ollama_no_think else self._finish_reason(response) != "length":
                     retry_kwargs = dict(api_kwargs)
                     retry_response = None
                     if ollama_no_think:

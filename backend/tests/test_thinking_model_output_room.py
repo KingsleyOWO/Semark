@@ -99,3 +99,43 @@ def test_asking_again_after_an_unusable_answer_does_not_add_the_room_twice(tmp_p
     for _ in range(2):
         asyncio.run(adapter.enrich_figure(image_path=tmp_path / "a.png"))
     assert limits == [2048, 2048 + THINKING_ROOM_TOKENS, 2048 + THINKING_ROOM_TOKENS]
+
+
+def test_drafts_on_ollama_are_asked_for_without_thinking(tmp_path):
+    """4 pictures with Muse Glimmer 1.5 (2026-12-22): as many wrong words either way, 350 s with thinking, 106 s without."""
+    from PIL import Image
+
+    Image.new("RGB", (64, 64), "white").save(tmp_path / "a.png")
+    good = json.dumps({"semantic_caption": "圖", "image_type": "photo", "all_text": [], "facts": [], "keywords": []})
+    asked = {}
+    for mode in (VLMApiMode.OLLAMA, VLMApiMode.OPENAI):
+        adapter, _ = server([(None, good, "stop")], mode)
+        create = adapter.client.chat.completions.create
+
+        async def record(**kwargs):
+            asked[mode] = kwargs.get("extra_body")
+            return await create(**kwargs)
+
+        adapter.client.chat.completions.create = record
+        asyncio.run(adapter.enrich_figure(image_path=tmp_path / "a.png"))
+    assert asked == {VLMApiMode.OLLAMA: {"reasoning_effort": "none"}, VLMApiMode.OPENAI: None}
+
+
+def test_a_server_that_refuses_the_thinking_switch_still_delivers_the_draft(tmp_path):
+    from PIL import Image
+
+    Image.new("RGB", (64, 64), "white").save(tmp_path / "a.png")
+    good = json.dumps({"semantic_caption": "圖", "image_type": "photo", "all_text": [], "facts": [], "keywords": []})
+    adapter, _ = server([(None, good, "stop")], VLMApiMode.OLLAMA)
+    create, formats = adapter.client.chat.completions.create, []
+
+    async def refuse(**kwargs):
+        formats.append("response_format" in kwargs)
+        if "extra_body" in kwargs:
+            raise RuntimeError("unknown field: reasoning_effort")
+        return await create(**kwargs)
+
+    adapter.client.chat.completions.create = refuse
+    result = asyncio.run(adapter.enrich_figure(image_path=tmp_path / "a.png"))
+    assert result.success and result.output["semantic_caption"] == "圖"
+    assert formats == [True, True]  # only the refused field is dropped

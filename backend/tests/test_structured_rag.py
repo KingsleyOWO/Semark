@@ -416,8 +416,8 @@ def test_builds_form_subdocuments_from_form_enrichments(tmp_path):
                         "主任、單位主管、院長依序簽署。"
                     ),
                     "field_schema": [
-                        {"name": "姓名", "type": "text", "required": True},
                         {"name": "姓名", "type": "text", "required": False},
+                        {"name": "姓名", "type": "text", "required": True, "evidence_text": "姓名（必填）"},
                         {"name": "保險", "type": "checkbox", "required": True},
                     ],
                     "retrieval_text": "用於兼任人員僱傭、見習、實習的新聘申請。",

@@ -110,22 +110,18 @@ def normalize_fields(fields: Any) -> list[SemanticField]:
             aliases = [str(item) for item in field.get("aliases", []) if str(item).strip()]
             evidence = str(field.get("evidence_text") or raw_name).strip() or None
             explicit_type = str(field.get("type") or "").strip()
-            explicit_req = str(field.get("requirement") or "").strip()
-            explicit_required = bool(field.get("required"))
+            requirement = field_requirement(field)
         else:
             raw_name = str(field or "").strip()
             aliases = []
             evidence = raw_name or None
             explicit_type = ""
-            explicit_req = ""
-            explicit_required = False
+            requirement = requirement_mark(raw_name)
         for name in split_merged_field_label(raw_name):
             clean_name = _normalize_field_name(name)
             if not clean_name or is_version_text(clean_name) or is_low_value_field_name(clean_name):
                 continue
             field_type = explicit_type or infer_field_type(clean_name)
-            requirement = explicit_req or infer_requirement(clean_name)
-            required = explicit_required or requirement == "required"
             section = infer_field_section(clean_name)
             key = (re.sub(r"\s+", "", clean_name).lower(), field_type.lower())
             if key in seen:
@@ -136,7 +132,7 @@ def normalize_fields(fields: Any) -> list[SemanticField]:
                     name=clean_name,
                     normalized_name=clean_name,
                     type=field_type,
-                    required=required,
+                    required=requirement == "required",
                     requirement=requirement,
                     section=section,
                     aliases=aliases,
@@ -200,16 +196,63 @@ def infer_field_type(name: str) -> str:
     return "text"
 
 
-def infer_requirement(name: str) -> str:
-    normalized = _normalize_field_name(name)
-    lowered = normalized.lower()
-    if normalized.startswith("□"):
-        return "conditional"
-    if re.search(r"預估|預借|需用日期|報支單位|付款|支票|戶名|銀行|帳號|預算|計畫|保險|申根|其他|變更|備註|代理人|主任秘書|副院長|院長|董事長", normalized) or re.search(r"\b(other|optional|if applicable|guardian|parent of minor|representative|witness|checkbox)\b", lowered):
-        return "conditional"
-    if re.search(r"申請單位|申請人|申請日期|姓名|職級|職稱|出差地點|出差事由|出差期間|單位主管|出差人簽", normalized) or re.search(r"\b(name|date signed|signature|signed|address|applicant|payee|taxpayer|ssn|social security|birthday)\b", lowered):
-        return "required"
-    return "situational"
+_REQUIREMENT_WORDS = (
+    ("optional", r"非必填|不必填|無須填寫|無需填寫|免填|選填|not\s+required|optional"),
+    ("conditional", r"如適用|若適用|if\s+applicable"),
+    ("required", r"必填|必須填寫|務必填寫|required"),
+)
+_WORD_BESIDE_FIELD = re.compile(
+    r"\s*[*＊]?\s*[:：]?\s*(?P<open>[(（\[【])?\s*(?:"
+    + "|".join(f"(?P<{kind}>{words})" for kind, words in _REQUIREMENT_WORDS)
+    + r")\s*(?P<close>[)）\]】])?",
+    re.IGNORECASE,
+)
+_REQUIREMENTS = frozenset({"required", "optional", "conditional", "starred"})
+
+
+def _mark_after(text: str) -> str:
+    match = _WORD_BESIDE_FIELD.match(text)
+    if match is None:
+        return ""
+    kind = next(kind for kind, _ in _REQUIREMENT_WORDS if match.group(kind))
+    # An English word counts only in brackets: 「Phone required for delivery」 is prose.
+    if match.group(kind).isascii() and not (match.group("open") and match.group("close")):
+        return ""
+    return kind
+
+
+def requirement_mark(name: str, evidence: str = "") -> str:
+    """What the source itself says about filling in this field, or "".
+
+    Only a mark standing beside the field counts: 必填, 選填, (required),
+    (optional), 如適用, (if applicable). An asterisk is reported as an asterisk
+    ("starred"): it is a required mark on one form and a footnote on the next.
+    A field's name is no evidence. 姓名 and 申請日期 used to be "required"
+    wherever they appeared, on forms that mark nothing and on one that says the
+    information is voluntary.
+    """
+    name = _normalize_field_name(name)
+    core = re.split(r"[(（\[【*＊]", name.lstrip("*＊ "), maxsplit=1)[0].strip()
+    if not core:
+        return ""
+    starred = name.startswith(("*", "＊"))
+    for text in (name, str(evidence or "")):
+        for match in re.finditer(re.escape(core), text):
+            if mark := _mark_after(text[match.end():]):
+                return mark
+            starred = starred or bool(
+                re.match(r"\s*[*＊]", text[match.end():]) or re.search(r"[*＊]\s*$", text[:match.start()])
+            )
+    return "starred" if starred else ""
+
+
+def field_requirement(field: dict[str, Any]) -> str:
+    """The requirement an earlier step read off the source, or the mark in its evidence.
+    A bare ``required: true`` from a model is a claim, not a mark."""
+    known = str(field.get("requirement") or "").strip()
+    if known in _REQUIREMENTS:
+        return known
+    return requirement_mark(str(field.get("name") or ""), str(field.get("evidence_text") or ""))
 
 
 def infer_field_section(name: str) -> str:

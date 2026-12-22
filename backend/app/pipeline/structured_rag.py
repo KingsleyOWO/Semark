@@ -12,7 +12,9 @@ from app.pipeline.content_coverage import TextCoverage
 from app.pipeline.corpus_rules import get_rules as get_corpus_rules
 from app.pipeline.delivery import atomic_write_json, atomic_write_jsonl, atomic_write_text
 from app.pipeline.semantic.language import (
+    described_field,
     display_form_section,
+    form_answer_scope,
     form_template_sections,
     get_form_language_pack,
     resolve_semantic_output_language,
@@ -25,6 +27,10 @@ from app.pipeline.semantic.language import (
 )
 from app.pipeline.semantic.normalizer import (
     clean_title_noise as semantic_clean_title_noise,
+)
+from app.pipeline.semantic.normalizer import (
+    field_requirement,
+    requirement_mark,
 )
 from app.pipeline.semantic.normalizer import (
     fields_to_dicts as semantic_fields_to_dicts,
@@ -1037,10 +1043,9 @@ def render_form_documents_markdown(
             for section, section_fields in _group_fields_by_section(field_records):
                 field_items = []
                 for record in section_fields:
-                    requirement = str(record.get("requirement") or ("required" if record.get("required") else "situational"))
-                    field_type = record.get("input_type") or "text"
-                    requirement_text = semantic_requirement_label(requirement, language)
-                    field_items.append(f"{record['field_name']}({requirement_text}, {field_type})")
+                    field_items.append(described_field(
+                        record["field_name"], str(record.get("requirement") or ""),
+                        str(record.get("input_type") or "text"), language))
                 separator = ", " if language == "en" else "、"
                 suffix = "." if language == "en" else "。"
                 section_label = display_form_section(str(section), language)
@@ -1482,12 +1487,15 @@ def _colon_label_hits(text: str) -> list[str]:
 
 
 def _form_text_signal_score(rows: list[list[str]]) -> int:
+    """Marks of a form's layout: boxes to tick and labels that end in a colon.
+
+    Words such as account, address and payee used to count here too. A portal guide
+    that only talks about them scored as a form with a single field, and that field
+    was a piece of a sentence (VA guide, page 2, 2026-10-23)."""
     text = _plain_text(" ".join(" ".join(str(cell or "") for cell in row) for row in rows))
     checkbox_score = text.count("□") + text.count("☐") + text.count("☑")
-    colon_label_score = len(_colon_label_hits(text))
-    english_hits = _english_form_field_hits(text)
-    signature_score = len(re.findall(r"\b(signature|signed|date signed|applicant|payee|taxpayer)\b", text, re.I))
-    return checkbox_score * 2 + min(colon_label_score, 12) + len(english_hits) * 2 + min(signature_score, 6)
+    return checkbox_score * 2 + min(len(_colon_label_hits(text)), 12)
+
 
 def is_form_like_document(document_ir: DocumentIR, rows: list[list[str]] | None = None) -> bool:
     """Return true when source and parser evidence point to a fillable form."""
@@ -1889,10 +1897,9 @@ def _build_form_semantic_guide(
     # notification form an approval section it does not have (demo run 2026-10-21).
     section_names = [display_form_section(section, language) for section in sections]
     grouped_fields = _group_field_dicts_by_section(fields)
-    conditional_fields = [
-        field for field in fields
-        if field.get("requirement") == "conditional" or str(field.get("name") or "").startswith(("□", "☐", "☑"))
-    ]
+    # Fields the form itself marks 如適用 / (if applicable). A checkbox is an option,
+    # not a condition, and a field name says neither.
+    conditional_fields = [field for field in fields if field_requirement(field) == "conditional"]
 
     if language == "en":
         guide_parts = [
@@ -1918,7 +1925,7 @@ def _build_form_semantic_guide(
             guide_parts.extend(["", f"## {pack.conditional_fields}"])
             for field in conditional_fields[:8]:
                 guide_parts.append(
-                    f"- {field['name']}: complete this field only when the selected option or actual case applies; do not treat it as always required."
+                    f"- {field['name']}: the form marks this field as applying only in some cases."
                 )
 
         if approval_fields:
@@ -1935,7 +1942,7 @@ def _build_form_semantic_guide(
         guide_parts.extend([
             "",
             f"## {pack.rag_summary}",
-            f"This document can answer questions about the purpose, applicable scenario, required fields, conditional fields, approval fields, and notes for \"{title}\".",
+            form_answer_scope(title, language),
         ])
         return guide_parts
 
@@ -1959,7 +1966,7 @@ def _build_form_semantic_guide(
     if conditional_fields:
         guide_parts.extend(["", f"## {pack.conditional_fields}"])
         for field in conditional_fields[:8]:
-            guide_parts.append(f"- {field['name']}：此欄位通常依勾選項目或實際情境填寫，不應一律視為必填。")
+            guide_parts.append(f"- {field['name']}：表單標示如適用才填。")
 
     if approval_fields:
         guide_parts.extend(["", f"## {pack.approval_flow}"])
@@ -1975,7 +1982,7 @@ def _build_form_semantic_guide(
     guide_parts.extend([
         "",
         f"## {pack.rag_summary}",
-        f"本文件可回答「{title}」的用途、適用情境、應填欄位、條件欄位、簽核欄位與注意事項。",
+        form_answer_scope(title, language),
     ])
     return guide_parts
 
@@ -2248,7 +2255,7 @@ def _extract_signature_fields_from_rows(rows: list[list[str]]) -> list[dict[str,
                     "name": name,
                     "type": "signature",
                     "required": False,
-                    "requirement": "situational",
+                    "requirement": "",
                     "section": "簽核/用印",
                     "aliases": [],
                     "evidence_text": raw,
@@ -2750,9 +2757,10 @@ def _infer_form_fields(rows: list[list[str]]) -> list[dict[str, Any]]:
             ):
                 field_names.append(text)
 
+    source_text = "\n".join(" ".join(cell for cell in row if cell) for row in rows)
     fields: list[dict[str, Any]] = []
     for name in _dedupe_strings(field_names):
-        requirement = _infer_requirement(name)
+        requirement = requirement_mark(name, source_text)
         fields.append(
             {
                 "name": name,
@@ -2849,36 +2857,6 @@ def _infer_field_type(name: str) -> str:
     if re.search(r"\b(email|phone|address)\b", lowered):
         return "text"
     return "text"
-
-
-def _infer_requirement(name: str) -> str:
-    normalized = _normalize_field_label(name)
-    lowered = normalized.lower()
-    if normalized.startswith(("□", "☐", "☑")):
-        return "conditional"
-    conditional_terms = [
-        "預估費用", "預借金額", "需用日期", "報支單位", "付款對象", "支票抬頭",
-        "戶名", "銀行", "帳號", "預算審查", "計畫名稱", "預算科目", "已耗用",
-        "審查人員", "保險", "申根", "其他", "變更", "備註", "代理人", "行政處總務",
-        "主任秘書", "副院長", "院長", "董事長",
-    ]
-    if any(term in normalized for term in conditional_terms):
-        return "conditional"
-    if re.search(r"\b(other|optional|if applicable|yes|no|vendor|student)\b", lowered):
-        return "conditional"
-    required_terms = [
-        "申請單位", "申請人", "申請日期", "姓名", "職級", "職稱", "出差地點",
-        "出差事由", "出差期間", "單位主管", "出差人簽名", "出差人簽章",
-    ]
-    if any(term in normalized for term in required_terms):
-        return "required"
-    if re.search(r"\b(name|date|signature|signed|address|applicant|payee|taxpayer|ssn)\b", lowered):
-        return "required"
-    return "situational"
-
-
-def _infer_required(name: str) -> bool:
-    return _infer_requirement(name) == "required"
 
 
 def _infer_form_notes(rows: list[list[str]]) -> list[str]:
@@ -3216,10 +3194,8 @@ def _records_from_form_output(
         if not field_name:
             continue
         field_type = str(field_data.get("type") or "text")
-        requirement = str(field_data.get("requirement") or "").strip()
-        required = bool(field_data.get("required")) or requirement == "required"
-        if not requirement:
-            requirement = "required" if required else "situational"
+        requirement = field_requirement(field_data)
+        requirement_text = semantic_requirement_label(requirement, language)
         section = str(field_data.get("section") or _infer_field_section(field_name))
         section_label = display_form_section(section, language)
         aliases = [str(item) for item in field_data.get("aliases", []) if str(item).strip()]
@@ -3227,8 +3203,9 @@ def _records_from_form_output(
         if language == "en":
             content = (
                 f"Form: {form_name}. Field: {field_name}. Section: {section_label}. "
-                f"Type: {field_type}. Requirement: {semantic_requirement_label(requirement, language)}. "
-                f"Purpose: fill in or verify \"{field_name}\"."
+                f"Type: {field_type}. "
+                + (f"Requirement: {requirement_text}. " if requirement_text else "")
+                + f"Purpose: fill in or verify \"{field_name}\"."
             )
             if aliases:
                 content += f" Aliases: {', '.join(aliases[:8])}."
@@ -3237,8 +3214,9 @@ def _records_from_form_output(
         else:
             content = (
                 f"表單：{form_name}。欄位：{field_name}。區塊：{section_label}。"
-                f"型態：{field_type}。填寫條件：{semantic_requirement_label(requirement, language)}。"
-                f"用途：填寫或確認「{field_name}」。"
+                f"型態：{field_type}。"
+                + (f"填寫條件：{requirement_text}。" if requirement_text else "")
+                + f"用途：填寫或確認「{field_name}」。"
             )
             if aliases:
                 content += f"別名：{'、'.join(aliases[:8])}。"
@@ -3252,7 +3230,7 @@ def _records_from_form_output(
                 "section": section,
                 "field_name": field_name,
                 "input_type": field_type,
-                "required": required,
+                "required": requirement == "required",
                 "requirement": requirement,
                 "field_order": field_order,
                 "aliases": aliases,
@@ -3318,17 +3296,6 @@ def _normalize_form_guide_versions(guide: str) -> str:
     return text
 
 
-def _requirement_label(requirement: str) -> str:
-    labels = {
-        "required": "明確必填",
-        "conditional": "條件填寫",
-        "situational": "依情境填寫",
-        "optional": "選填",
-    }
-    return labels.get(requirement, "依情境填寫")
-
-
-
 def _ensure_form_semantic_guide(
     *,
     form_name: str,
@@ -3359,13 +3326,13 @@ def _ensure_form_semantic_guide(
                 additions.extend([
                     "",
                     f"## {pack.rag_summary}",
-                    f"This document can answer questions about the purpose, applicable scenario, required fields, conditional fields, approval fields, and notes for \"{form_name}\".",
+                    form_answer_scope(form_name, language),
                 ])
             else:
                 additions.extend([
                     "",
                     f"## {pack.rag_summary}",
-                    f"本文件可回答「{form_name}」的用途、適用情境、應填欄位、條件欄位、簽核欄位與注意事項。",
+                    form_answer_scope(form_name, language),
                 ])
         return (guide + "\n" + "\n".join(additions)).strip() if additions else guide
 
@@ -3378,7 +3345,7 @@ def _ensure_form_semantic_guide(
             continue
         copied = dict(field_item)
         copied.setdefault("section", _infer_field_section(name))
-        copied.setdefault("requirement", "required" if copied.get("required") else "situational")
+        copied["requirement"] = field_requirement(copied)
         field_dicts.append(copied)
 
     signature_fields = [
@@ -3448,7 +3415,8 @@ def _dedupe_form_fields(fields: Any) -> list[dict[str, Any]]:
             continue
 
         existing = seen[key]
-        existing["required"] = bool(existing.get("required") or field_data.get("required"))
+        existing["requirement"] = field_requirement(existing) or field_requirement(field_data)
+        existing["required"] = existing["requirement"] == "required"
         existing_aliases = [
             str(item) for item in existing.get("aliases", []) if str(item).strip()
         ]

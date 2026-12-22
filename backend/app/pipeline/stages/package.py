@@ -62,7 +62,8 @@ from app.pipeline.quality_gate import (
     write_quality_gate,
 )
 from app.pipeline.repair_guard import repair_preserves_facts
-from app.pipeline.semantic.language import resolve_semantic_output_language
+from app.pipeline.semantic.language import described_field, resolve_semantic_output_language
+from app.pipeline.semantic.normalizer import field_requirement
 from app.pipeline.stages.normalize import is_non_content
 from app.pipeline.structured_rag import (
     build_form_documents_rag,
@@ -6030,12 +6031,9 @@ class PackageStage:
                     if isinstance(field, dict):
                         name = field.get("name", "")
                         field_type = field.get("type", "text")
-                        if semantic_output_language == "en":
-                            required = "required" if field.get("required") else "optional"
-                        else:
-                            required = "必填" if field.get("required") else "選填"
                         if name:
-                            parts.append(f"- {name} ({field_type}, {required})")
+                            parts.append("- " + described_field(
+                                name, field_requirement(field), field_type, semantic_output_language))
 
         # Note: triggers are NOT added here - they are collected by caller and output once at end
         return "\n".join(parts), watermarks

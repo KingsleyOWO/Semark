@@ -83,18 +83,16 @@ SECTION_TRANSLATIONS = {
 
 REQUIREMENT_LABELS = {
     "zh-TW": {
-        "required": "明確必填",
-        "conditional": "條件填寫",
-        "situational": "依情境填寫",
+        "required": "必填",
+        "conditional": "如適用才填",
         "optional": "選填",
-        "default": "依情境填寫",
+        "starred": "來源標 *",
     },
     "en": {
         "required": "required",
-        "conditional": "conditional",
-        "situational": "situational",
+        "conditional": "if applicable",
         "optional": "optional",
-        "default": "situational",
+        "starred": "marked *",
     },
 }
 
@@ -147,11 +145,25 @@ def display_form_section(section: str, language: Any) -> str:
 
 
 def requirement_label(requirement: str, language: Any) -> str:
+    """The source's own mark in the output language; "" for an unmarked field."""
     lang = normalize_semantic_output_language(language)
     if lang == "auto":
         lang = "zh-TW"
     labels = REQUIREMENT_LABELS[lang]  # type: ignore[index]
-    return labels.get(requirement, labels["default"])
+    return labels.get(requirement, "")
+
+
+def described_field(name: str, requirement: str, field_type: str, language: Any) -> str:
+    """「姓名(必填, name)」, or 「姓名(name)」 when the source marks nothing."""
+    parts = [part for part in (requirement_label(requirement, language), field_type) if part]
+    return f"{name}({', '.join(parts)})"
+
+
+def form_answer_scope(form_name: str, language: Any) -> str:
+    """The query hook of a form document. It names no kind of field the form may lack."""
+    if normalize_semantic_output_language(language) == "en":
+        return f"This document can answer questions about the purpose, applicable scenario, fields, and notes for \"{form_name}\"."
+    return f"本文件可回答「{form_name}」的用途、適用情境、欄位與注意事項。"
 
 
 def form_template_sections(language: Any, *, include_field_descriptions: bool = False) -> list[str]:

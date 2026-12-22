@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
+from .language import described_field
 from .schema import SemanticDocument, SemanticField
 
 
@@ -49,7 +50,7 @@ def _render_form(document: SemanticDocument) -> str:
     if document.fields:
         lines.append("## 表單欄位")
         for section, fields in grouped.items():
-            items = [f"{field.normalized_name}({_requirement_label(field.requirement)}, {field.type})" for field in fields]
+            items = [described_field(field.normalized_name, field.requirement, field.type, "zh-TW") for field in fields]
             lines.append(f"- {section}：{'、'.join(items)}。")
     return "\n".join(line for line in lines if line is not None).strip() + "\n"
 
@@ -85,7 +86,3 @@ def _group_fields(fields: list[SemanticField]) -> dict[str, list[SemanticField]]
     ordered = {section: grouped[section] for section in order if section in grouped}
     ordered.update({section: values for section, values in grouped.items() if section not in order})
     return ordered
-
-
-def _requirement_label(requirement: str) -> str:
-    return {"required": "明確必填", "conditional": "條件填寫", "situational": "依情境填寫", "optional": "選填"}.get(requirement, "依情境填寫")

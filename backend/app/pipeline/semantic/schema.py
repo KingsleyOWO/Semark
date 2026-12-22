@@ -37,7 +37,8 @@ class SemanticField:
     normalized_name: str
     type: str = "text"
     required: bool = False
-    requirement: str = "situational"
+    # required / optional / conditional / starred as the source marks it; "" when unmarked.
+    requirement: str = ""
     section: str = "表單欄位"
     aliases: list[str] = field(default_factory=list)
     evidence_text: str | None = None

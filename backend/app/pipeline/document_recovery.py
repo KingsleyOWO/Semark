@@ -39,7 +39,7 @@ from app.pipeline.review_sources import (
     needs_content_recovery,
 )
 
-RECOVERY_VERSION = "document-tools-v18-rereads-keep-provenance-disputes-stay"
+RECOVERY_VERSION = "document-tools-v19-repairs-need-evidence"
 SKILLS = Path(__file__).with_name("recovery_skills")
 TOOL_DESCRIPTIONS = {
     "ocr_image": "Only for small disputed lettering: PaddleOCR on ONE smaller original-image 0..1000 region of one mapped image at scale 2/4, around a line bbox an earlier OCR returned. repair_image already reads the whole picture with PaddleOCR itself, so a whole-image OCR request is run as repair_image. Returns source-bound line IDs, coordinates and scores. No content is published.",
@@ -705,6 +705,74 @@ class RecoveryController:
                     "potential_review_pages": sorted(affected)}
         return cost
 
+    async def picture_ocr_lines(self, block_id):
+        from app.adapters.ocr import ocr_python
+
+        source = self.inventory.word_images.get(block_id)
+        return await self.owner._ocr_lines(source, self.inventory) if source is not None and ocr_python() else None
+
+    async def evidenced_method(self, ir, page, block):
+        """This picture's next repair method that independent evidence backs; None when none is left.
+
+        A method without evidence is passed over, not spent: the next round asks again.
+        """
+        from app.pipeline.image_edits import known_issues, review_corrections
+        from app.pipeline.image_recovery import delivered_picture_text, picture_part_ids
+        from app.pipeline.repair_evidence import settled_against_delivery
+
+        passed = self.state.setdefault("methods_without_evidence", {})[block.block_id] = []
+        lines = await self.picture_ocr_lines(block.block_id)
+        delivered = delivered_picture_text(self, block, ir)
+        remarks = known_issues(self.owner.state, self.state, page, block.block_id, picture_part_ids(ir, block.block_id))
+        reading = self.owner.state["pages"].get(str(page), {}).get("word_image_readings", {}).get(block.block_id) or {}
+        settled = settled_against_delivery(reading.get("text"), remarks, delivered, lines)
+        while True:
+            method = self.repair_method(block.block_id)
+            # A delivery patch adds only what two looks at the picture read (delivery_patch_statements).
+            if (method == "delivery_patch" or method == "review_correction" and review_corrections(remarks, delivered, lines)
+                    or method in {"targeted_edit", "full"} and settled):
+                return method
+            if method == "full":
+                return None
+            passed.append(method)
+
+    async def evidenced_action(self, ir, problem, blocks, image_targets, recent):
+        """The repair this problem's evidence calls for; None leaves it as it is, labelled unverified."""
+        page = problem.get("page_idx")
+        # A picture with a problem of its own has its turns there, not a second one under its page.
+        pictures = blocks if problem.get("kind") == "image" else [
+            b for b in image_targets if "image:" + b.block_id not in self.state["issues"]]
+        for block in pictures:
+            if method := await self.evidenced_method(ir, page, block):
+                return RecoveryDecision(action="repair_image", block_id=block.block_id,
+                                        reason=f"Independent evidence against the delivered picture: {method}")
+        if page is None or problem.get("block_id") or not ir.has_physical_pages():
+            return None
+        from app.pipeline.repair_evidence import undelivered_page_lines
+
+        delivered = "\n".join(p.read_text() for p in delivered_documents(self.root / "outputs"))
+        if missing := undelivered_page_lines(self.inventory.pdf, page, delivered):
+            constraints = self.tool_constraints(problem, blocks)
+            for action in ("read_source", "reparse_pdf"):
+                if constraints[action]["available"] and all(s["action"] != action for s in recent):
+                    return RecoveryDecision(action=action, reason=f"{len(missing)} lines of the page's own text are not delivered")
+        return None
+
+    async def refuse_lost_wording(self, before, candidate, pages, block):
+        """A repair may not drop a line OCR, or the page's own text, reads and the delivery had."""
+        from app.pipeline.image_recovery import delivered_picture_text, repaired_parts
+        from app.pipeline.repair_evidence import lost_wording, printed_page_lines
+
+        if block is not None:
+            lines = await self.picture_ocr_lines(block.block_id)
+            old = delivered_picture_text(self, block, before)
+            new = "\n".join(b.get_text() for b in repaired_parts(candidate, block.block_id))
+        else:
+            lines = [line for page in pages for line in printed_page_lines(self.inventory.pdf, page)]
+            old, new = ["\n".join(b.get_text() for b in ir.blocks) for ir in (before, candidate)]
+        if lost := lost_wording(lines, old, new):
+            raise ValueError("repair_lost_source_wording: " + " / ".join(lost)[:400])
+
     async def run(self, ir, *, issue_ids=None, max_new_actions=None):
         if not self.inventory.complete or not self.inventory.pdf:
             self.state["stop_reason"] = "source_inventory_unavailable"
@@ -803,6 +871,16 @@ class RecoveryController:
                         allowed[0:0] = ["ocr_image", "repair_image"]
                     allowed = [a for a in allowed if a != "ocr_image" or sum(
                         s["action"] == "ocr_image" for s in recent) < 2]
+                    planned = None
+                    if self.owner.limits.repair_needs_evidence:
+                        planned = await self.evidenced_action(ir, problem, scoped_blocks, image_targets, recent)
+                        if planned is None:
+                            if issue["status"] != "improved":
+                                issue.update(status="deferred", reason=(
+                                    "no_independent_evidence: nothing but a model's remark says what is wrong here; "
+                                    "delivered as it is, labelled unverified"))
+                            break
+                        allowed = [planned.action, "defer"]
                     features = self.source_features(problem, scoped_blocks)
                     constraints = self.tool_constraints(problem, scoped_blocks)
                     allowed = [a for a in allowed if constraints[a]["available"]]
@@ -823,7 +901,7 @@ class RecoveryController:
                                            estimates=estimates)
                         break
                     allowed = feasible + ["defer"]
-                    decision = await self.call("recovery_plan", {
+                    decision = planned or await self.call("recovery_plan", {
                         "issue": problem, "tools": {k: TOOL_DESCRIPTIONS[k] for k in allowed},
                         "evidence_catalog": self.evidence_catalog(problem, scoped_blocks),
                         "source_candidates": [{"block_id": b.block_id, "type": b.type.value,
@@ -977,6 +1055,9 @@ class RecoveryController:
                             # Recorded even when the method fails, so it is never chosen again for this picture.
                             if method != "full":
                                 step["method"] = method
+                        if self.owner.limits.repair_needs_evidence:
+                            await self.refuse_lost_wording(ir, candidate, pages, picture_block(self, ir, decision.block_id)
+                                                           if decision.action == "repair_image" else None)
                         self.record_candidate(ir, candidate, pages, folder, decision.action)
                         if decision.action == "resolve_source":
                             await self.renderer(self.owner.config, candidate, folder, self.root, self.parse_cache)

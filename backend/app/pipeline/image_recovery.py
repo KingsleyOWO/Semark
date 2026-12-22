@@ -284,7 +284,8 @@ def kept_text_pieces(text):
 
 
 def method_attempted(recovery_state, block_id, method):
-    return any(s.get("action") == "repair_image" and s.get("block_id") == block_id
+    """Tried already, or passed over because no evidence backs it (see repair_evidence)."""
+    return method in recovery_state.get("methods_without_evidence", {}).get(block_id, []) or any(s.get("action") == "repair_image" and s.get("block_id") == block_id
                and s.get("method") == method for s in recovery_state.get("steps", []))
 
 

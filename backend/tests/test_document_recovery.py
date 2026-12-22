@@ -23,7 +23,9 @@ def isolate_pdf_parser(monkeypatch, tmp_path):
 
 
 def cfg(**changes):
-    return PipelineConfig(agentic=AgenticConfig(max_model_calls=40, max_seconds=600, **changes))
+    """Repairs planned by a model, whatever the evidence; test_repairs_need_evidence covers the default."""
+    return PipelineConfig(agentic=AgenticConfig(max_model_calls=40, max_seconds=600,
+                                                **{"repair_needs_evidence": False, **changes}))
 
 
 class RecoveryModel(AuditModel):

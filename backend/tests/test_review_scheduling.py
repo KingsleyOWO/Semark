@@ -127,7 +127,7 @@ async def test_table_issue_waits_for_page_coverage_and_never_uses_fixed_legacy_r
 
     monkeypatch.setattr(recovery, 'render_candidate', renderer)
     model = Routed()
-    owner = DocumentReview(PipelineConfig(), model, model)
+    owner = DocumentReview(PipelineConfig(agentic=AgenticConfig(repair_needs_evidence=False)), model, model)
     _, report = await owner.run(ir, tmp_path, source_path=source, rebuild=rebuild)
     tasks = [item[0] for item in model.trace]
     later_page = next(i for i, item in enumerate(model.trace) if item[:2] == ('audit_page', 'page:1'))

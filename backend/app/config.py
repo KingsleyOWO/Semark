@@ -244,6 +244,9 @@ class AgenticConfig(BaseModel):
     # in the 5 reports rerun on v20.22 the first audit used almost all of it, and 325 of 338 issues
     # were never tried. Pages it could not reach are audited after the repairs if time is left.
     recovery_reserve_share: float = Field(default=0.25, ge=0, le=0.5)
+    # A repair starts only where something other than the drafting model says what is wrong
+    # (decided 2026-12-22); off, a model plans repairs for every problem a review names.
+    repair_needs_evidence: bool = True
 
 
 class PipelineConfig(BaseModel):

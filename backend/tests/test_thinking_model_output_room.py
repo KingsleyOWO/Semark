@@ -67,11 +67,27 @@ def model_query(model):
 
 def test_ollama_calls_that_switch_thinking_off_keep_their_limits():
     done = json.dumps({"ok": True})
-    adapter, limits = server([("想", done, "stop"), ("想", done, "stop")], VLMApiMode.OLLAMA)
+    adapter, limits = server([(None, done, "stop"), (None, done, "stop")], VLMApiMode.OLLAMA)
     model = RegionModel(adapter, 8192)
     model_query(model)
     model_query(model)
     assert limits == [768, 768]
+
+
+def test_an_ollama_model_that_thinks_even_when_told_not_to_gets_the_room():
+    done = json.dumps({"ok": True})
+    adapter, limits = server([("想", done, "stop"), ("想", done, "stop")], VLMApiMode.OLLAMA)
+    model = RegionModel(adapter, 8192)
+    model_query(model)
+    model_query(model)
+    assert limits == [768, 768 + THINKING_ROOM_TOKENS]
+
+
+def test_only_the_first_picture_is_read_twice_on_ollama_too():
+    adapter, limits = server([("想很久", "", "length"), ("想", "{}", "stop"), ("想", "{}", "stop")], VLMApiMode.OLLAMA)
+    ask(adapter)
+    ask(adapter)
+    assert limits == [2048, 2048 + THINKING_ROOM_TOKENS, 2048 + THINKING_ROOM_TOKENS]
 
 
 def test_asking_again_after_an_unusable_answer_does_not_add_the_room_twice(tmp_path):

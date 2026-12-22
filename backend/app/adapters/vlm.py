@@ -54,7 +54,7 @@ FIGURE_KINDS = frozenset({"figure_caption", "figure_description"})
 
 # Added to every output limit once a server is seen to return thinking, which counts against the
 # limit. Mistral 5 Nano always thinks: 1,200-2,100 tokens a picture at low effort (2026-12-22).
-# On Ollama thinking is switched off by the calls that need it off, so limits there stay as set.
+# Asking Ollama to switch thinking off is not enough: Muse Glimmer 1.5 returns some regardless.
 THINKING_ROOM_TOKENS = 4096
 
 # ===================== Pydantic Schema Models =====================
@@ -783,9 +783,8 @@ class VLMAdapter:
         """Give later calls room for thinking when this server returns it with its answers."""
         message = response.choices[0].message
         extra = getattr(message, "model_extra", None) or {}
-        if self.config.api_mode != VLMApiMode.OLLAMA and any(
-            getattr(message, name, None) or extra.get(name) for name in ("reasoning_content", "reasoning", "thinking")
-        ):
+        if any(getattr(message, name, None) or extra.get(name)
+               for name in ("reasoning_content", "reasoning", "thinking")):
             self.thinking_room = THINKING_ROOM_TOKENS
 
     @staticmethod

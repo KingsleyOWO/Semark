@@ -121,3 +121,36 @@ async def test_delivered_figures_are_not_appended_to_main_again(tmp_path):
     for figure in figures:
         document = (run / "outputs/documents" / f"{figure['asset_id']}.md").read_text()
         assert TextCoverage([document]).covers(figure["retrieval_text"])
+
+
+FLOW = {
+    "image_type": "flowchart",
+    "semantic_caption": "申請案件的審核流程圖。",
+    "structured_content": "申請 > 審核 > 結案",
+    "facts": ["流程由申請開始，經審核後結案。"],
+    "all_text": ["申請", "3 日", "審核", "3 日", "結案"],
+    "keywords": ["審核"],
+}
+
+
+@pytest.mark.asyncio
+async def test_a_flowchart_document_keeps_every_repeat_of_a_label(tmp_path):
+    """Two steps with the same deadline are two labels. A verified figure document of
+    the 2026-10 batch lost 1,359 repeated lines that main.md still had."""
+    asset = (await _assets(tmp_path, {"flow": FLOW}))["flow"]
+    document = PackageStage()._render_split_asset_document(asset, "示範報告", "示範報告.pdf")
+
+    assert document.count("3 日") == asset.retrieval_text.count("3 日") == 2
+
+
+def test_page_text_added_to_a_partial_flowchart_keeps_what_the_model_read(tmp_path):
+    ir = _ir("flow")
+    ir.blocks += [Block(block_id=f"t{i}", type=BlockType.TEXT, page_idx=0, reading_order=5 + i,
+                        bbox_norm=[200, 220 + 20 * i, 400, 235 + 20 * i], payload={"text": text})
+                  for i, text in enumerate(["審核流程圖", "申請", "主管核准", "審核", "結案", "歸檔"])]
+
+    result = PackageStage()._augment_visual_output_from_page_text(FLOW, ir, ir.get_block("flow"))
+
+    assert result["all_text"].count("3 日") == 2
+    assert result["all_text"].count("申請") == 1
+    assert "主管核准" in result["all_text"]

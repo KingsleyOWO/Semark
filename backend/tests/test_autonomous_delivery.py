@@ -583,6 +583,24 @@ async def test_unverified_picture_keeps_only_the_text_read_off_it(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_unverified_picture_keeps_every_repeat_of_a_line(tmp_path):
+    # Two cells of one table hold the same number. 2026-12: 656 picture documents of a
+    # 44-report batch lost 2,164 such lines; in one member table a value vanished and
+    # every column after it moved up by one.
+    read = ['Jan', '12', '7', 'Feb', '12', '7']
+    ir, source, model = _split_picture_fixture(tmp_path, 'needs_review', read)
+    outputs = tmp_path / 'outputs'
+    (outputs / 'documents/main.md').write_text('\n'.join(['Source page 1: Revenue 100, cost 80.', *read]))
+    ir, _ = await DocumentReview(config(), model, model).run(ir, tmp_path, source_path=source)
+    finalize_delivery(ir, tmp_path, config())
+
+    assert (outputs / 'documents/fig0000.md').read_text() == '# Picture, page 1\n\n' + '\n'.join(read) + '\n'
+    assert (outputs / 'documents/main.md').read_text().split('\n') == ['Source page 1: Revenue 100, cost 80.', *read]
+    picture = next(c for c in read_chunks(tmp_path) if 'pic' in c['block_ids'])
+    assert '\n'.join(read) in picture['content']
+
+
+@pytest.mark.asyncio
 async def test_unverified_picture_with_nothing_read_leaves_no_document(tmp_path):
     ir, source, model = _split_picture_fixture(tmp_path, 'needs_review', [])
     ir, _ = await DocumentReview(config(), model, model).run(ir, tmp_path, source_path=source)

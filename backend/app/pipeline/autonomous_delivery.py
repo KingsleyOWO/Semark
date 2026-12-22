@@ -420,7 +420,8 @@ def keep_only_read_text(ir, outputs, pictures, asset_records, language, renderer
         caption = scrub_transcribed_privacy(image_content_caption(block.payload).strip())
         lines = []
         for line in PackageStage._strip_watermark_lines([str(v).strip() for v in record.get("all_text") or []]):
-            if line and line not in lines:
+            # Every repeat stays: two cells of one table hold the same number.
+            if line:
                 lines.append(scrub_transcribed_privacy(line))
         lines += illegible(bid, block, renderer._block_to_text(block), lines)
         text = "\n".join(([caption] if caption else []) + lines)

@@ -4221,7 +4221,7 @@ class PackageStage:
             return result
 
         structured_lines = split_vlm_lines(result.get("structured_content", ""))
-        existing_all_text = split_vlm_lines(result.get("all_text", []))
+        existing_all_text = split_vlm_lines(result.get("all_text", []), unique=False)
         image_type = str(result.get("image_type") or "").lower()
         if image_type not in ("", "other", "figure", "flowchart"):
             # A classified chart/table/org chart is not a process. Neither path
@@ -4236,7 +4236,7 @@ class PackageStage:
             return result
 
         result["image_type"] = "flowchart"
-        merged = self._dedupe_visual_lines([*existing_all_text, *page_lines])
+        merged = self._with_missing_visual_lines(existing_all_text, page_lines)
         merged = self._filter_merged_visual_label_lines(
             merged,
             self._visual_reference_labels_from_output(result),
@@ -4264,6 +4264,16 @@ class PackageStage:
                 continue
             lines.append(text)
         return cls._dedupe_visual_lines(lines)
+
+    @classmethod
+    def _with_missing_visual_lines(cls, read: list[str], other: list[str]) -> list[str]:
+        """``read`` as it stands, repeats included, then what only ``other`` holds.
+        Two steps of a process with the same deadline are two labels."""
+        def key(line: str) -> str:
+            return re.sub(r"\s+", "", line).lower()
+
+        known = {key(line) for line in read}
+        return [*read, *(line for line in cls._dedupe_visual_lines(other) if key(line) not in known)]
 
     @staticmethod
     def _dedupe_visual_lines(lines: list[str]) -> list[str]:
@@ -4893,8 +4903,8 @@ class PackageStage:
         )
         retrieval_all_text = self._extract_visual_text_lines_from_retrieval_text(asset.retrieval_text, language)
         if retrieval_all_text:
-            existing_all_text = split_vlm_lines(visual_output.get("all_text", ""))
-            visual_output["all_text"] = self._dedupe_visual_lines([*existing_all_text, *retrieval_all_text])
+            existing_all_text = split_vlm_lines(visual_output.get("all_text", ""), unique=False)
+            visual_output["all_text"] = self._with_missing_visual_lines(existing_all_text, retrieval_all_text)
         visual_structured_content = render_vlm_text(visual_output.get("structured_content", ""))
         if title.startswith("Figure ") and (visual_structured_content or asset.semantic_caption):
             title = self._infer_visual_asset_title(

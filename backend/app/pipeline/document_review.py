@@ -4,13 +4,15 @@ import hashlib
 import json
 import re
 import time
+from collections import defaultdict
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.adapters.vlm import VLMAdapter
-from app.config import settings
+from app.config import VLMApiMode, settings
 from app.models.document_ir import BlockType
 from app.pipeline.agentic import AgenticRepair, BudgetExhausted, RegionModel, _crop, visual_issues
 from app.pipeline.delivery import atomic_write_json
@@ -260,7 +262,17 @@ class SharedModel:
         return await self.controller._call(task, payload, image, schema), 0
 
 
+def review_limits_identity(limits):
+    """The settings that can change a finding; how many pages are read at once cannot."""
+    return limits.model_dump(exclude={"review_concurrency"})
+
+
 class DocumentReview(AgenticRepair):
+    def __init__(self, config, model=None, reviewer=None):
+        super().__init__(config, model, reviewer)
+        self._picture_locks = defaultdict(asyncio.Lock)
+        self._ocr_turn = asyncio.Lock()
+
     def _record(self, record, status, reason):
         record.update(status=status, reason=reason)
         self._save()
@@ -282,7 +294,32 @@ class DocumentReview(AgenticRepair):
         return await super()._call(task, payload, image, schema, timeout_seconds=seconds)
 
     def _remaining(self):
-        return self.limits.max_seconds - self.state["usage"]["seconds"]
+        return self.limits.max_seconds - self._spent()
+
+    async def _inspect_pages(self, pages, ir, inventory, run_path, report):
+        """Audit independent pages in order, several at once where the review's server allows it."""
+        limit = (1 if self.config.review_vlm.api_mode == VLMApiMode.OLLAMA else self.limits.review_concurrency)
+        turn, reporting = asyncio.Semaphore(limit), asyncio.Lock()
+        completed = 0
+
+        async def audit(page):
+            nonlocal completed
+            async with turn:
+                async with reporting:  # one writer at a time: it stores progress through one database session
+                    await report(completed, page)
+                await self._inspect(page, ir, inventory, run_path)
+                completed += 1
+
+        tasks = [asyncio.create_task(audit(page)) for page in pages]
+        self._parallel = min(limit, len(tasks))
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            # A cancelled run must not leave pages reading in the background.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._parallel = 1
 
     async def _word_picture_readings(self, blocks, inventory):
         from app.pipeline.image_source_review import (
@@ -292,30 +329,34 @@ class DocumentReview(AgenticRepair):
         )
         pictures = getattr(inventory, "word_images", {})
         cache = self.state.setdefault("word_image_readings", {})
-        pending, selected = {}, {}
+        selected = {}
+        paths = {}
         for block in blocks:
             if path := pictures.get(block.block_id):
                 key = digest([REVIEW_VERSION, hashlib.sha256(path.read_bytes()).hexdigest(),
                               VLMAdapter.compute_config_hash(self.config.review_vlm)])
                 selected[block.block_id] = key
-                if key not in cache:
-                    pending[key] = path
-        pending = list(pending.items())
+                paths[key] = path
         from app.pipeline.semantic.language import resolve_semantic_output_language
         # Relationship sentences can be delivered verbatim by a delivery patch, so they
         # are written in the document's language; printed lettering is still copied as printed.
         language = resolve_semantic_output_language(self.config.package.semantic_output_language.value, inventory.ir)
-        for start in range(0, len(pending), WORD_PICTURE_BATCH_SIZE):
-            batch = pending[start:start + WORD_PICTURE_BATCH_SIZE]
-            ids = [f"image{i}" for i in range(len(batch))]
-            # No captions, neighboring prose or previous outputs enter this blind call.
-            reading = await read_word_picture_batch(self, {
-                "sources": [{"source_id": sid} for sid in ids], "image_order": ids,
-                "relationship_language": language,
-            }, [path for _, path in batch], source_ids=ids)
-            for (key, _), item in zip(batch, reading.items, strict=True):
-                cache[key] = item.model_dump()
-            self._save()
+        # A picture printed on two pages under audit is read by the first; sorted, two pages never wait on each other.
+        async with AsyncExitStack() as reading_now:
+            for key in sorted(key for key in paths if key not in cache):
+                await reading_now.enter_async_context(self._picture_locks[key])
+            pending = [(key, path) for key, path in paths.items() if key not in cache]
+            for start in range(0, len(pending), WORD_PICTURE_BATCH_SIZE):
+                batch = pending[start:start + WORD_PICTURE_BATCH_SIZE]
+                ids = [f"image{i}" for i in range(len(batch))]
+                # No captions, neighboring prose or previous outputs enter this blind call.
+                reading = await read_word_picture_batch(self, {
+                    "sources": [{"source_id": sid} for sid in ids], "image_order": ids,
+                    "relationship_language": language,
+                }, [path for _, path in batch], source_ids=ids)
+                for (key, _), item in zip(batch, reading.items, strict=True):
+                    cache[key] = item.model_dump()
+                self._save()
         from app.pipeline.image_source_review import inherited_image_readings
         readings = inherited_image_readings(blocks, inventory.run_path)
         readings.update({bid: WordPictureItem.model_validate(cache[key]) for bid, key in selected.items()})
@@ -355,18 +396,16 @@ class DocumentReview(AgenticRepair):
             observation="Source and actual delivery audited with smaller response scopes after format failure.")
 
     async def _inspect(self, page, ir, inventory, run_path):
-        before = self.state["usage"]["seconds"]
-        started = time.monotonic()
         try:
-            record = await self._inspect_page(page, ir, inventory, run_path)
-        except Exception as exc:
-            record = {"page_idx": page, "status": "needs_review", "reason": "source_review_error: " + str(exc)[:500]}
-            self.state["pages"][str(page)] = record
-        try:
-            return self._certify_native_text_blocks(page, ir, inventory, run_path, record)
+            with self._timed():
+                try:
+                    record = await self._inspect_page(page, ir, inventory, run_path)
+                except Exception as exc:
+                    record = {"page_idx": page, "status": "needs_review",
+                              "reason": "source_review_error: " + str(exc)[:500]}
+                    self.state["pages"][str(page)] = record
+                return self._certify_native_text_blocks(page, ir, inventory, run_path, record)
         finally:
-            counted = self.state["usage"]["seconds"] - before
-            self.state["usage"]["seconds"] += max(0, time.monotonic() - started - counted)
             self._save()
 
     def build_page_review_input(self, page, ir, inventory, run_path):
@@ -476,27 +515,35 @@ class DocumentReview(AgenticRepair):
     async def _ocr_lines(self, source, inventory):
         """PaddleOCR lines of one original picture, cached per picture and OCR runtime; None if unreadable.
 
-        Local OCR spends no model call, but its time counts against the review's limit.
+        Local OCR spends no model call, but its time counts against the review's limit. One picture at
+        a time, however many pages are under audit: each reading starts its own engine.
         """
-        from PIL import Image
-
         from app.adapters import ocr
 
         sha = hashlib.sha256(source.read_bytes()).hexdigest()
         key = digest([sha, ocr.ocr_runtime_identity()])
         cache = self.state.setdefault("ocr_lines", {})
-        if key not in cache:
-            remaining = self._remaining()
-            if remaining < 60:
-                return None
-            started = time.monotonic()
-            try:
+        async with self._ocr_turn:
+            if key not in cache:
+                await self._read_ocr_lines(source, inventory, sha, key, cache)
+        return cache.get(key, {}).get("lines")
+
+    async def _read_ocr_lines(self, source, inventory, sha, key, cache):
+        from PIL import Image
+
+        from app.adapters import ocr
+
+        remaining = self._remaining()
+        if remaining < 60:
+            return
+        started = time.monotonic()
+        try:
+            with self._timed():
                 with Image.open(source) as image:
                     scale = 2 if image.width * image.height < 1_500_000 else 1
                 folder = inventory.directory / "ocr" / sha[:16]
                 try:
-                    regions = [[0, 0, 1000, 1000]]
-                    value = await ocr.read_ocr(source, regions[0], scale, folder, timeout=min(90, remaining))
+                    value = await ocr.read_ocr(source, [0, 0, 1000, 1000], scale, folder, timeout=min(90, remaining))
                     lines = [line.get("text", "") for line in value.get("lines", [])]
                 except ValueError as exc:
                     if not str(exc).startswith("ocr_output_capacity_exceeded"):
@@ -507,15 +554,12 @@ class DocumentReview(AgenticRepair):
                         value = await ocr.read_ocr(source, [0, top, 1000, min(1000, top + 300)], scale, folder,
                                                    timeout=min(90, max(1, self._remaining())))
                         lines += [line.get("text", "") for line in value.get("lines", [])]
-                cache[key] = {"lines": lines}
-            except (ValueError, TimeoutError, OSError) as exc:
-                cache[key] = {"error": str(exc)[:200]}
-            finally:
-                elapsed = time.monotonic() - started
-                cache.setdefault(key, {})["seconds"] = round(elapsed, 2)
-                self.state["usage"]["seconds"] += elapsed
-                self._save()
-        return cache[key].get("lines")
+            cache[key] = {"lines": lines}
+        except (ValueError, TimeoutError, OSError) as exc:
+            cache[key] = {"error": str(exc)[:200]}
+        finally:
+            cache.setdefault(key, {})["seconds"] = round(time.monotonic() - started, 2)
+            self._save()
 
     async def _ocr_votes(self, blocks, readings, inventory, record):
         """PaddleOCR votes on each picture line the blind reading cannot find in the delivery.
@@ -1096,7 +1140,7 @@ class DocumentReview(AgenticRepair):
         source_sha = hashlib.sha256(source_path.read_bytes()).hexdigest() if source_path and source_path.is_file() else None
         from app.pipeline.document_recovery import SKILLS
         skill_hash = digest([(str(p.relative_to(SKILLS)), p.read_text()) for p in sorted(SKILLS.glob("*/SKILL.md"))])
-        fingerprint = digest([REVIEW_VERSION, skill_hash, input_identity(ir), source_sha, self.limits.model_dump(),
+        fingerprint = digest([REVIEW_VERSION, skill_hash, input_identity(ir), source_sha, review_limits_identity(self.limits),
                               VLMAdapter.compute_config_hash(self.config.vlm),
                               VLMAdapter.compute_config_hash(self.config.review_vlm)])
         saved = read_json(self.state_path, {})
@@ -1169,17 +1213,20 @@ class DocumentReview(AgenticRepair):
         self._reserve = (0, self.limits.max_seconds * self.limits.recovery_reserve_share) if recovery_runner else None
         self._protected_budget = (0, 0)
         self._phase = "audit"
-        for completed, page in enumerate(order):
+
+        async def reviewing(completed, page):
             if progress:
                 await progress({"phase": "source_review", "total": len(order), "completed": completed,
                                 "current": {"page_idx": page}, "message": "Reviewing source against final documents and chunks"})
+
+        # Repairs wait until every source page has had its first audit, so no page changes under another's.
+        repairs_follow = self.limits.recovery_enabled or not rebuild or self.limits.mode == "off"
+        if repairs_follow:
+            await self._inspect_pages(order, working, inventory, run_path, reviewing)
+        for completed, page in enumerate([] if repairs_follow else order):
+            await reviewing(completed, page)
             record = await self._inspect(page, working, inventory, run_path)
-            if not rebuild or self.limits.mode == "off":
-                continue
-            if self.limits.recovery_enabled:
-                # Queue recovery only after every source page has had its initial inspection.
-                continue
-            if self.limits.recovery_enabled or record["status"] != "needs_review":
+            if record["status"] != "needs_review":
                 continue
             findings = [r for r in record.get("review", {}).get("blocks", []) if r["status"] == "needs_review"]
             for finding in findings:
@@ -1204,11 +1251,13 @@ class DocumentReview(AgenticRepair):
         # Changed paragraphs can affect earlier pages; invalidate/recheck their exact inputs too.
         final_order = sorted(order, key=lambda page: (bool(self.state["pages"].get(str(page), {}).get("review")),
                                                      order.index(page)))
-        for completed, page in enumerate(final_order):
+
+        async def verifying(completed, page):
             if progress:
                 await progress({"phase": "final_review", "total": len(order), "completed": completed,
                                 "current": {"page_idx": page}, "message": "Verifying final delivery after recovery"})
-            await self._inspect(page, working, inventory, run_path)
+
+        await self._inspect_pages(final_order, working, inventory, run_path, verifying)
         recovery = self.state.get("recovery", {})
         for issue in recovery.get("issues", {}).values():
             if issue["status"] == "resolved" and "page_idx" in issue:

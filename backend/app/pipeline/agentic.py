@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 
@@ -316,25 +317,54 @@ class AgenticRepair:
         self.reviewer = reviewer
         self.state: dict = {}
         self.state_path: Path | None = None
+        self._parallel = 1  # requests the review sends at once right now
+        self._running: dict[object, float] = {}  # work in progress -> when its allowance ends
+        self._held = 0.0  # allowance charged ahead for that work
+        self._clock = 0.0  # when the running work was last charged
 
     def _save(self):
         atomic_write_json(self.state_path, self.state, ensure_ascii=False, indent=2)
 
+    def _spent(self):
+        """Seconds used so far; work starting now overlaps what is running, so that allowance is not counted."""
+        ticking = time.monotonic() - self._clock if self._running else 0
+        return self.state["usage"]["seconds"] - self._held + ticking
+
+    def _settle(self, change):
+        """Charge the clock up to now, let work start or end, then set aside the longest allowance still running."""
+        spent, now = self._spent(), time.monotonic()
+        change(now)
+        self._clock = now
+        self._held = max(0.0, max(self._running.values(), default=now) - now)
+        self.state["usage"]["seconds"] = spent + self._held
+
+    @contextmanager
+    def _timed(self, allowance=0.0):
+        """Charge the time on the clock: calls that overlap, or a page and its own calls, cost it once.
+
+        Until the work ends its whole allowance is charged, so a process killed halfway has spent it.
+        """
+        work = object()
+        self._settle(lambda now: self._running.update({work: now + allowance}))
+        try:
+            yield
+        finally:
+            self._settle(lambda now: self._running.pop(work))
+
     async def _call(self, task, payload, image, schema, *, timeout_seconds=None):
         calls = self.state["usage"]["model_calls"]
-        remaining = self.limits.max_seconds - self.state["usage"]["seconds"]
+        remaining = self.limits.max_seconds - self._spent()
         if calls >= self.limits.max_model_calls or remaining <= 0:
             raise BudgetExhausted("model/time budget exhausted")
         self.state["usage"]["model_calls"] += 1
-        timeout = min(remaining, AGENTIC_CALL_TIMEOUT_SECONDS, self.config.review_vlm.request_timeout_seconds
+        # A server answering several requests at once gives each about half its speed.
+        longest = AGENTIC_CALL_TIMEOUT_SECONDS * (2 if self._parallel > 1 else 1)
+        timeout = min(remaining, longest, self.config.review_vlm.request_timeout_seconds
                       if task in REVIEW_TASKS else self.config.vlm.request_timeout_seconds)
         if timeout_seconds is not None:
             timeout = min(timeout, timeout_seconds)
         if timeout <= 0:
             raise BudgetExhausted("phase time budget exhausted")
-        before = self.state["usage"]["seconds"]
-        self.state["usage"]["seconds"] += timeout
-        self._save()
         started = time.monotonic()
         images = image if isinstance(image, list) else ([image] if image else [])
         entry = {"task": task, "block_id": payload.get("block_id"),
@@ -343,7 +373,9 @@ class AgenticRepair:
                  "timeout_seconds": round(timeout, 3)}
         try:
             client = self.reviewer if task in REVIEW_TASKS else self.model
-            data, tokens = await asyncio.wait_for(client.query(task, payload, image, schema), timeout=timeout)
+            with self._timed(timeout):
+                self._save()
+                data, tokens = await asyncio.wait_for(client.query(task, payload, image, schema), timeout=timeout)
             self.state["usage"]["tokens"] += tokens
             entry["tokens"] = tokens
             data = schema.model_validate(without_echoes(data, payload, schema)).model_dump()
@@ -360,7 +392,6 @@ class AgenticRepair:
         finally:
             entry["duration_seconds"] = round(time.monotonic() - started, 3)
             self.state["calls"].append(entry)
-            self.state["usage"]["seconds"] = before + time.monotonic() - started
             self._save()
 
     @staticmethod

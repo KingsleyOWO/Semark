@@ -33,6 +33,7 @@ CONTEXT = 2        # characters each side of a difference that must be read with
 MIN_EVIDENCE = 4   # a shorter stretch is found by accident
 _HOLE = "\ufffc"   # an unread spot as compared: never equal to lettering
 MIN_SIMILARITY = 0.6  # below this another reader's line is another line, not this one read otherwise
+STRAY = 2          # characters a reader makes of a stroke or an ornament beside a line
 _HAN = re.compile(r"[\u3400-\u9fff]")
 
 NOT_READ_BY_OCR = "ocr does not read the second reading's wording"
@@ -327,6 +328,33 @@ class _Votes:
                     "ocr": read_by_ocr}
         return (i1, i2, replacement, forward, evidence), None
 
+    def stray_mark(self, line):
+        """(the difference, the edit) taking off a mark only the draft read at one end of a line, or None.
+
+        A mark at a line's end has nothing opposite it, so no difference is found there. It goes
+        when both others have the rest as a line of their own, neither reads the line as drafted
+        anywhere, and the document writes the rest but never the drafted line: a logo's first
+        stroke was drafted as a digit before the brand's name in three pictures of one report
+        (2026-12-23), a name its text wrote on every page.
+        """
+        folded = line.folded
+        for size in range(1, STRAY + 1):
+            for i1, i2 in ((0, size), (len(folded) - size, len(folded))):
+                rest = folded[:i1] + folded[i2:]
+                # A rest no longer than a mark is not told from one.
+                if (len(rest) <= STRAY or _HOLE in folded[i1:i2]
+                        or not (self.reader.has_line(rest) and self.ocr.has_line(rest))
+                        or folded in self.reader.text or folded in self.ocr.text
+                        or rest not in self.document or folded in self.document):
+                    continue
+                start, end = next(span for own, span in zip(self.reader.lines, self.reader.spans, strict=True)
+                                  if own.folded == rest)
+                opposite = end if i1 else start
+                evidence = {"drafted": line.written(i1, i2), "read": "",
+                            "second_reading": self.reader.lines_of(start, end), "ocr": self.ocr.reading_of(rest)}
+                return (i1, i2, opposite, opposite, start, end), (i1, i2, "", False, evidence)
+        return None
+
     def correct(self, text, siblings=()):
         """A line of the lettering with every difference both other readers read written in."""
         line = _Line(text)
@@ -340,6 +368,8 @@ class _Votes:
                 accepted.append((difference, edit))
             elif why:
                 refused.append((difference, why))
+        if stray := self.stray_mark(line):
+            accepted.append(stray)
         corrected, _ = line.with_edits([edit for _, edit in accepted])
         if accepted:
             folded = _Line(corrected).folded

@@ -607,3 +607,95 @@ def test_a_line_unlike_any_other_readers_line_is_not_compared_with_one():
     verdict = judged(["週年慶全館八折", "憑券再折五十元"], "週年慶全館八折", ["週年慶全館八折", "憑發票兌換贈品"])
 
     assert verdict["alone"] == ["憑券再折五十元"] and not verdict["disputed"]
+
+
+# A logo's first stroke was drafted as a digit before the brand name in each of three pictures of one
+# report (2026-12-23). Both other readers read the name alone, and the report's own text writes it
+# so on every page; nothing compared them, for a mark at a line's end has nothing opposite it.
+
+BRAND_PAGE = "晴空坊成立於二〇一九年\n晴空坊的門市設於河岸"
+
+
+def test_a_mark_before_a_line_goes_when_both_read_the_line_without_it_and_the_document_writes_it_so():
+    result = reconcile(draft(["1晴空坊", "Tea.House"]), "晴空坊\nTea.House", ["晴空坊", "Tea.House"],
+                       document_text=BRAND_PAGE)
+
+    assert lettering(result) == ["晴空坊", "Tea.House"]
+    assert [(c["drafted"], c["read"], c["corrected_line"]) for c in result["corrections"]] == [("1", "", "晴空坊")]
+    assert judge_lettering(lettering(result), "晴空坊\nTea.House", ["晴空坊", "Tea.House"])["evidence"] == "lettering_match"
+
+
+def test_a_mark_after_a_line_goes_the_same_way():
+    result = reconcile(draft(["晴空坊7"]), "晴空坊", ["晴空坊"], document_text=BRAND_PAGE)
+
+    assert lettering(result) == ["晴空坊"]
+
+
+def test_the_mark_is_taken_out_of_the_description_that_repeats_it():
+    result = reconcile(draft(["1晴空坊"], caption="標誌上方為「1晴空坊」，下方為英文", keywords=["1晴空坊", "標誌"]),
+                       "晴空坊", ["晴空坊"], document_text=BRAND_PAGE)
+
+    assert result["output"]["semantic_caption"] == "標誌上方為「晴空坊」，下方為英文"
+    assert result["output"]["keywords"] == ["晴空坊", "標誌"]
+
+
+def test_a_mark_stays_when_the_document_does_not_write_the_line_without_it():
+    result = reconcile(draft(["1晴空坊"]), "晴空坊", ["晴空坊"], document_text="本店每週二公休")
+
+    assert lettering(result) == ["1晴空坊"]
+    assert result["corrections"] == []
+
+
+def test_a_mark_stays_when_the_document_writes_the_line_with_it():
+    result = reconcile(draft(["1晴空坊"]), "晴空坊", ["晴空坊"], document_text=BRAND_PAGE + "\n1晴空坊旗艦店")
+
+    assert lettering(result) == ["1晴空坊"]
+
+
+def test_a_mark_stays_when_only_one_reader_reads_the_line_without_it():
+    assert lettering(reconcile(draft(["1晴空坊"]), "1晴空坊", ["晴空坊"], document_text=BRAND_PAGE)) == ["1晴空坊"]
+    assert lettering(reconcile(draft(["1晴空坊"]), "晴空坊", ["1晴空坊"], document_text=BRAND_PAGE)) == ["1晴空坊"]
+
+
+def test_a_mark_stays_when_a_reader_reads_it_on_a_line_of_its_own():
+    assert lettering(reconcile(draft(["1晴空坊"]), "1\n晴空坊", ["晴空坊"], document_text=BRAND_PAGE)) == ["1晴空坊"]
+    assert lettering(reconcile(draft(["1晴空坊"]), "晴空坊", ["1", "晴空坊"], document_text=BRAND_PAGE)) == ["1晴空坊"]
+
+
+def test_a_spot_the_draft_could_not_read_before_a_line_keeps_its_mark():
+    result = reconcile(draft(["[?]晴空坊"]), "晴空坊", ["晴空坊"], document_text=BRAND_PAGE)
+
+    assert lettering(result) == ["[?]晴空坊"]
+
+
+def test_a_line_no_longer_than_a_mark_is_left_whole():
+    result = reconcile(draft(["1晴空"]), "晴空", ["晴空"], document_text="晴空萬里的午後")
+
+    assert lettering(result) == ["1晴空"]
+
+
+def test_a_mark_stays_when_the_others_read_the_rest_only_inside_a_longer_line():
+    result = reconcile(draft(["1晴空坊"]), "歡迎光臨晴空坊河岸店", ["歡迎光臨晴空坊河岸店"], document_text=BRAND_PAGE)
+
+    assert lettering(result)[0] == "1晴空坊"
+    assert result["corrections"] == []
+
+
+def test_a_mark_stays_when_one_reader_has_the_rest_only_inside_a_longer_line():
+    longer = "歡迎光臨晴空坊河岸店"
+    kept = reconcile(draft(["1晴空坊"]), longer, ["晴空坊"], document_text=BRAND_PAGE)
+    assert lettering(kept)[0] == "1晴空坊" and kept["corrections"] == []
+    kept = reconcile(draft(["1晴空坊"]), "晴空坊", [longer], document_text=BRAND_PAGE)
+    assert lettering(kept)[0] == "1晴空坊" and kept["corrections"] == []
+
+
+def test_more_than_a_mark_is_not_taken_off_a_line():
+    result = reconcile(draft(["新開幕晴空坊"]), "晴空坊", ["晴空坊"], document_text=BRAND_PAGE)
+
+    assert lettering(result) == ["新開幕晴空坊"]
+
+
+def test_a_line_is_not_cut_down_to_one_the_draft_already_has():
+    result = reconcile(draft(["1晴空坊", "晴空坊"]), "晴空坊", ["晴空坊"], document_text=BRAND_PAGE)
+
+    assert lettering(result) == ["1晴空坊", "晴空坊"]

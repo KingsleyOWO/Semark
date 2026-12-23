@@ -55,7 +55,8 @@ _SOFT_CODE_REMARK = re.compile(
     r"Independent image relationships are incomplete|Image relationship audit omitted or duplicated|"
     r"Image relationship \S+ remains (?:missing|uncertain)|has no (?:grounded|owned) quote|"
     r"Split image relationship coverage is incomplete|Independent Word image reading is incomplete|"
-    r"Independent Word image reading supplied no content")
+    r"Independent Word image reading supplied no content|"
+    r"Delivered lettering was not read a second time|PaddleOCR reads delivered lettering differently")
 _HARD_CODE_REMARK = re.compile(r"remains contradicted|direction differs|position differs|"
                                r"Independent original image wording is absent or different")
 _RELATION = re.compile(
@@ -116,8 +117,25 @@ def _names(remark, ids):
     return any(found in ids for found in _BLOCK_ID.findall(remark))
 
 
+# Holds on a picture nothing was found wrong with, because its lettering was not really checked
+# (decided 2026-12-23): the label changes, no repair is tried.
+UNCHECKED_LETTERING = {"unread_lettering", "ocr_disagreement"}
+
+
 def picture_content_confirmed(page, block_id, names, delivered):
     """Whether the review of one source page confirms a picture block's own content.
+
+    Finding nothing wrong is not enough when nobody read the delivered lettering a second
+    time, or when OCR reads it otherwise.
+    """
+    if any(i.get("block_id") == block_id and i.get("failure_kind") in UNCHECKED_LETTERING
+           for i in page.get("image_issues") or []):
+        return False
+    return picture_without_known_fault(page, block_id, names, delivered)
+
+
+def picture_without_known_fault(page, block_id, names, delivered):
+    """Whether the review of one source page found nothing wrong in a picture block's own content.
 
     ``names`` are the IDs a remark may call the picture by (its own and its original
     picture's); ``delivered`` is the block's delivered text. The block's own verified

@@ -161,12 +161,12 @@ async def test_the_page_audit_sees_the_ocr_vote_before_judging_the_picture(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_a_picture_without_a_disputed_line_does_not_wait_for_ocr(tmp_path, monkeypatch):
+async def test_a_picture_without_a_disputed_line_is_audited_without_ocr_votes(tmp_path, monkeypatch):
     ir, source, model = _picture_page(tmp_path, monkeypatch, DELIVERED.splitlines())
     from app.adapters import ocr
 
     async def unused(*args, **kwargs):
-        raise AssertionError("OCR runs only where readings disagree")
+        raise AssertionError("OCR votes only where readings disagree; no drafted lettering is recorded here to check")
     monkeypatch.setattr(ocr, "read_ocr", unused)
 
     class Agreeing(type(model)):

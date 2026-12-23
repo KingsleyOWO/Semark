@@ -28,7 +28,7 @@ from app.pipeline.review_policy import (
     _names,
     page_review_problems,
     partial_review_accepted,
-    picture_content_confirmed,
+    picture_without_known_fault,
     picture_problems,
     soft_review_remark,
 )
@@ -288,7 +288,7 @@ class RecoveryController:
         for block in self.inventory.blocks(page, ir):
             if block.block_id in texts:
                 names = {block.block_id, block.payload.get("agentic_image_origin") or block.block_id}
-                if picture_content_confirmed(record, block.block_id, names, texts[block.block_id]):
+                if picture_without_known_fault(record, block.block_id, names, texts[block.block_id]):
                     settled.add(block.block_id)
         return settled
 

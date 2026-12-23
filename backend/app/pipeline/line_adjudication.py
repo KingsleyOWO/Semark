@@ -7,9 +7,10 @@ compared, so OCR noise elsewhere in a long line does not matter; a span OCR
 cannot settle leaves the line unverified.
 """
 import difflib
+import re
 
 from app.pipeline.content_coverage import normalized_text
-from app.pipeline.zh_text import to_taiwan_traditional
+from app.pipeline.zh_text import _get_opencc, to_taiwan_traditional
 
 CONTEXT = 3        # characters kept on each side of a differing span
 MIN_EVIDENCE = 4   # a snippet shorter than this is too common to be a vote
@@ -18,6 +19,12 @@ MIN_SIMILARITY = 0.6
 
 def _folded(text):
     return normalized_text(to_taiwan_traditional(text))
+
+
+def _one_script(text):
+    """Folded with every character in one script: OCR writes 松 for 鬆 inside traditional lines."""
+    converter = _get_opencc("t2s")
+    return _folded(converter.convert(text) if converter else text)
 
 
 def _counterpart(line, delivered):
@@ -41,13 +48,13 @@ def _snippets(reading, delivered):
             yield (delivered[max(0, i1 - CONTEXT):i2 + CONTEXT], reading[max(0, j1 - CONTEXT):j2 + CONTEXT])
 
 
-def _ocr_window(text, ocr_lines):
+def _ocr_window(text, ocr_lines, fold=_folded):
     """The one to three consecutive OCR lines that read this line (OCR wraps long lines).
 
     Comparing against the whole picture would let 「Numeral Samples」 elsewhere
     vote on 「Alphabet Samles」.
     """
-    folded = [_folded(line) for line in ocr_lines]
+    folded = [fold(line) for line in ocr_lines]
     best, score = ("", ""), 0.0
     for start in range(len(folded)):
         for end in range(start + 1, min(start + 3, len(folded)) + 1):
@@ -94,3 +101,31 @@ def adjudicate(disputed, delivered, ocr_lines):
         verdicts.append({"reading_line": line, "delivered_line": delivered_line, "ocr_reads": ocr_reads,
                          "verdict": verdict})
     return verdicts
+
+
+_HAN = re.compile(r"[\u3400-\u9fff]")
+UNREADABLE = "[?]"  # how a draft marks a character it could not read
+
+
+def check_lettering(lettering, ocr_lines):
+    """(backed, differs): whether OCR reads every delivered line, and the lines it reads otherwise.
+
+    A line counts as read otherwise only when OCR has one of about the same length with
+    different Chinese characters in the same place; OCR confuses 0/o and 1/l by itself. A line
+    OCR does not find is neither: small print it misses proves nothing. Lines the draft marked
+    unreadable are left out, and at least one line must be long enough to be a vote.
+    """
+    everything = "".join(_one_script(line) for line in ocr_lines)
+    lines = {_one_script(line): line.strip() for line in lettering if UNREADABLE not in line and _folded(line)}
+    missing = {folded: line for folded, line in lines.items() if folded not in everything}
+    differs = []
+    for folded, line in missing.items():
+        reads, window = _ocr_window(folded, ocr_lines, _one_script) if len(folded) >= MIN_EVIDENCE else ("", "")
+        changes = [op for op in difflib.SequenceMatcher(None, folded, window, autojunk=False).get_opcodes()
+                   if op[0] != "equal"]
+        # 「健康」 against 「保健」 is one insertion and one deletion, not a replacement.
+        if (window and abs(len(window) - len(folded)) <= 2
+                and _HAN.search("".join(folded[i1:i2] for _, i1, i2, _, _ in changes))
+                and _HAN.search("".join(window[j1:j2] for _, _, _, j1, j2 in changes))):
+            differs.append({"delivered_line": line, "ocr_reads": reads})
+    return bool(not missing and any(len(folded) >= MIN_EVIDENCE for folded in lines)), differs

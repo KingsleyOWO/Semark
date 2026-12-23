@@ -14,7 +14,7 @@ from app.config import settings
 from app.models.document_ir import BlockType
 from app.pipeline.agentic import AgenticRepair, BudgetExhausted, RegionModel, _crop, visual_issues
 from app.pipeline.delivery import atomic_write_json
-from app.pipeline.final_delivery import read_json
+from app.pipeline.final_delivery import read_json, read_jsonl
 from app.pipeline.image_source_review import ImageRelationshipCheck
 from app.pipeline.review_policy import reviewed_block_usable
 from app.pipeline.review_sources import (
@@ -37,7 +37,7 @@ OCR_VOTE_POLICY = (
     "the author's typos and variant spellings: never 'correct' it, and do not fail a block for a spelling OCR "
     "confirms. verdict=delivery settles that line as delivered, even where your own reading of it differs. "
     "OCR is evidence, not certification: still check every other part of the picture against the pixels.")
-REVIEW_VERSION = "document-review-20261016.2-table-cells-match"
+REVIEW_VERSION = "document-review-20261223.1-lettering-read-twice"
 SCHEDULER_VERSION = "tool-scheduler-20260930.1-complete-tool-budget"
 
 
@@ -376,6 +376,8 @@ class DocumentReview(AgenticRepair):
             renderer = ChunkStage(self.config, ir)
             renderer._asset_text = renderer._load_asset_retrieval_text(run_path / "outputs")
             self._delivery_cache = (renderer, DeliveryExcerpts(run_path, content_blocks(ir)))
+            self._lettering = {row.get("block_id"): row.get("all_text") or []
+                               for row in read_jsonl(run_path / "outputs/assets_index.jsonl")}
             self._delivery_cache_key = key
         renderer, excerpts = self._delivery_cache
         context_blocks = []
@@ -562,6 +564,44 @@ class DocumentReview(AgenticRepair):
         record["images"] = [i for i in record["images"] if i.get("label") != label] + [
             {"path": str(proof.relative_to(run_path)), "sha256": sha, "label": label}]
         return True
+
+    async def _check_lettering(self, readings, review, inventory, record):
+        """Hold a picture about to pass whose delivered lettering nobody read again, or OCR reads otherwise.
+
+        Rerun 2026-12-22 with one model drafting and reviewing: 9 of 30 passed pictures had
+        misread words. An empty blind reading had counted as a soft remark (4), and a misreading
+        both readings share never reached OCR, which was asked only about disagreements (5).
+        """
+        from app.adapters import ocr
+        from app.pipeline.line_adjudication import check_lettering
+        from app.pipeline.review_policy import picture_without_known_fault
+
+        record["review"] = review.model_dump()
+        for finding in review.blocks:
+            bid = finding.block_id
+            reading, lettering = readings.get(bid), self._lettering.get(bid)
+            source = getattr(inventory, "word_images", {}).get(bid)
+            if (reading is None or source is None or not lettering
+                    or not picture_without_known_fault(record, bid, {bid}, "\n".join(
+                        [self._delivery_cache[0]._asset_text.get(bid, ""), *lettering]))):
+                continue
+            lines = await self._ocr_lines(source, inventory) if ocr.ocr_python() else None
+            backed, differs = check_lettering(lettering, lines or [])
+            record.setdefault("ocr_lettering", {})[bid] = {"backed": backed, "differs": differs}
+            if differs:
+                kind = "ocr_disagreement"
+                issue = "PaddleOCR reads delivered lettering differently: " + "; ".join(
+                    f"{d['delivered_line']} -> {d['ocr_reads']}" for d in differs)
+            elif not backed and (reading.kind != "transcription" or not reading.text.strip()):
+                kind, issue = "unread_lettering", ("Delivered lettering was not read a second time: "
+                                                   + reading.observation)
+            else:
+                continue
+            finding.status, finding.context_complete = "needs_review", False
+            finding.observation = issue[:700]
+            review.source_complete = False
+            review.issues = (review.issues + [bid + ": " + issue])[:30]
+            record["image_issues"].append({"block_id": bid, "failure_kind": kind, "detail": issue[:500]})
 
     def _native_text_evidence(self, inventory):
         from app.pipeline.native_page_check import NativePageText
@@ -817,6 +857,7 @@ class DocumentReview(AgenticRepair):
                             "failure_kind": "image_relationship_mismatch" if relation_issue else
                                             "unreadable_text" if not reading.complete else "reading_disagreement",
                             "detail": issue[:500]})
+            await self._check_lettering(readings, review, inventory, record)
             existing = {item["block_id"] for item in record["image_issues"]}
             for finding in review.blocks:
                 block = next(b for b in blocks if b.block_id == finding.block_id)

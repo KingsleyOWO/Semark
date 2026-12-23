@@ -39,7 +39,11 @@ OCR_VOTE_POLICY = (
     "the author's typos and variant spellings: never 'correct' it, and do not fail a block for a spelling OCR "
     "confirms. verdict=delivery settles that line as delivered, even where your own reading of it differs. "
     "OCR is evidence, not certification: still check every other part of the picture against the pixels.")
-REVIEW_VERSION = "document-review-20261223.2-lettering-read-twice"
+REVIEW_VERSION = "document-review-20261223.3-three-readers"
+# A page the review certified with no model: its Word text by the text layer, its pictures line by line.
+CROSS_READ_MATCH = "native_text_and_picture_lettering_match"
+CROSS_READ_HELD = "picture_lettering_unconfirmed"
+READ_AHEAD = "readings_ahead.json"  # beside review_state.json: what was read while the drafts were written
 SCHEDULER_VERSION = "tool-scheduler-20260930.1-complete-tool-budget"
 
 
@@ -361,6 +365,268 @@ class DocumentReview(AgenticRepair):
         readings = inherited_image_readings(blocks, inventory.run_path)
         readings.update({bid: WordPictureItem.model_validate(cache[key]) for bid, key in selected.items()})
         return readings
+
+    def _reads_across(self, ir, inventory):
+        """Whether this document's pictures are read by three readers: a native Word file under an applying review."""
+        return bool(self.limits.cross_reading and self.limits.mode == "apply" and inventory.pdf
+                    and inventory.complete and not ir.has_physical_pages())
+
+    @staticmethod
+    def _original_picture(block, inventory):
+        """The picture as Word holds it: the one matched to a page, or its export when no page render matched."""
+        if path := getattr(inventory, "word_images", {}).get(block.block_id):
+            return path
+        sha = (block.payload.get("word_source") or {}).get("image_sha256")
+        exported = inventory.directory / f"word-image-{sha}.png"
+        return exported if sha and exported.is_file() else None
+
+    def _original_pictures(self, ir, inventory):
+        return {b.block_id: path for b in content_blocks(ir) if b.type == BlockType.IMAGE
+                and (path := self._original_picture(b, inventory))}
+
+    @staticmethod
+    def _source_file(ir, source_path=None):
+        if source_path is None:
+            source_path = next((settings.get_doc_path(ir.doc_id) / "source").glob("original.*"), None)
+            if source_path is None and Path(ir.source.path).is_file():
+                source_path = Path(ir.source.path)
+        return source_path
+
+    async def read_ahead(self, ir, run_path, source_path=None):
+        """Read a native Word document's pictures a second time and with OCR before its review starts.
+
+        Run beside the drafts: on a 61-page report (2026-12-23) one machine drafted for 25 minutes
+        while the review's machine stood idle, and the 62 second readings then took 26. Nothing
+        here needs a draft. Kept in a file of its own, which the review adopts by picture and
+        review model; a review model served by the drafting server is not asked, since that
+        server answers one request at a time.
+        """
+        self.limits = self.config.agentic.model_copy(deep=True)
+        if not self.limits.cross_reading or self.limits.mode != "apply" or ir.has_physical_pages():
+            return
+        inventory = SourceInventory(ir, run_path, self._source_file(ir, source_path))
+        await asyncio.wait_for(inventory.prepare(allow_conversion=True), 120)
+        if not self._reads_across(ir, inventory):
+            return
+        directory = run_path / "agentic"
+        directory.mkdir(parents=True, exist_ok=True)
+        self.state_path = directory / READ_AHEAD
+        saved = read_json(self.state_path, {})
+        self.state = saved if saved.get("version") == REVIEW_VERSION else {
+            "version": REVIEW_VERSION, "usage": {"model_calls": 0, "seconds": 0.0, "tokens": 0, "actions": 0},
+            "calls": [], "events": []}
+        self._phase, self._reserve, self._protected_budget = "read_ahead", None, (0, 0)
+        self.reviewer = self.reviewer or RegionModel(VLMAdapter(self.config.review_vlm), self.limits.max_output_tokens)
+        await self._picture_readers(self._original_pictures(ir, inventory), inventory,
+                                    second_reading=self.config.review_vlm.base_url != self.config.vlm.base_url)
+        self._save()
+
+    def _adopt_read_ahead(self, directory):
+        """Take over what read_ahead read: keyed by picture bytes and review model, so nothing stale fits."""
+        ahead = read_json(directory / READ_AHEAD, {})
+        if ahead.get("version") != REVIEW_VERSION:
+            return
+        for name in ("picture_lettering", "ocr_lines"):
+            mine = self.state.setdefault(name, {})
+            mine.update({key: value for key, value in (ahead.get(name) or {}).items() if key not in mine})
+        self.state["read_ahead"] = {**ahead.get("usage", {}), "pictures_read": len(ahead.get("picture_lettering") or {})}
+
+    async def _picture_readers(self, pictures, inventory, *, second_reading=True):
+        """What the review model and PaddleOCR each read off original pictures: {block_id: {reading, ocr}}.
+
+        One picture a request, several at once where the server allows: a reading that runs to the
+        token limit (2 of 62 did, after 330 and 374 s) costs one picture, and is not asked for again,
+        since at temperature 0 the answer repeats. PaddleOCR reads on the CPU meanwhile.
+        """
+        from pydantic import ValidationError
+
+        from app.adapters import ocr
+        from app.pipeline.agentic import ModelOutputError
+        from app.pipeline.recovery_models import NativeReading
+
+        cache = self.state.setdefault("picture_lettering", {})
+        review_model = VLMAdapter.compute_config_hash(self.config.review_vlm)
+        keys = {bid: digest([REVIEW_VERSION, hashlib.sha256(path.read_bytes()).hexdigest(), review_model])
+                for bid, path in pictures.items()}
+        limit = 1 if self.config.review_vlm.api_mode == VLMApiMode.OLLAMA else self.limits.review_concurrency
+        turn = asyncio.Semaphore(limit)
+
+        def room():
+            """Output room the review server gets for thinking; it grows once an answer shows thinking."""
+            return getattr(getattr(self.reviewer, "adapter", None), "thinking_room", None)
+
+        async def read(key, path):
+            async with turn, self._picture_locks[key]:
+                for _ in range(2):
+                    if key in cache:
+                        return
+                    given = room()
+                    try:
+                        # No caption, neighbouring prose or draft enters this call.
+                        answer = await self._call("transcribe_picture", {
+                            "sources": [{"source_id": "image0"}], "image_order": ["image0"]}, [path], NativeReading)
+                        item = answer["items"][0]
+                        cache[key] = {name: item[name] for name in ("text", "complete", "observation", "kind")}
+                    except BudgetExhausted:
+                        return
+                    except (ModelOutputError, ValidationError) as exc:
+                        # Cut off before the server was known to think first: the room is there now.
+                        if getattr(exc, "finish_reason", None) == "length" and room() != given:
+                            continue
+                        cache[key] = {"error": str(exc)[:300]}
+                    except Exception as exc:  # a stalled server: the picture stays unread, the review goes on
+                        self.state["events"].append({"status": "picture_reading_failed", "picture": path.name,
+                                                     "error": type(exc).__name__ + ": " + str(exc)[:200]})
+                    self._save()
+                    return
+
+        async def recognise():
+            if ocr.ocr_python():
+                for path in dict.fromkeys(pictures.values()):
+                    await self._ocr_lines(path, inventory)
+
+        unread = {key: pictures[bid] for bid, key in keys.items() if key not in cache} if second_reading else {}
+        tasks = [asyncio.create_task(read(key, path)) for key, path in unread.items()]
+        tasks.append(asyncio.create_task(recognise()))
+        self._parallel = max(1, min(limit, len(unread)))
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            # A cancelled run must not leave pictures reading in the background.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._parallel = 1
+        return {bid: {"reading": cache.get(keys[bid]) or {},
+                      "ocr": await self._ocr_lines(path, inventory) or [] if ocr.ocr_python() else []}
+                for bid, path in pictures.items()}
+
+    async def _cross_read(self, ir, inventory, run_path, rebuild, progress=None):
+        """Read every original picture twice more and write into the drafts what both readings agree on."""
+        from app.pipeline.picture_corrections import correct_drafts, document_wording
+
+        pictures = self._original_pictures(ir, inventory)
+        if progress and pictures:
+            await progress({"phase": "picture_reading", "total": len(pictures), "completed": 0,
+                            "message": "Reading each original picture a second time and with OCR"})
+        self._readers = await self._picture_readers(pictures, inventory) if pictures else {}
+        if not rebuild:  # nothing can re-render the delivery: the drafts stay as written and are only judged
+            return
+        result = correct_drafts(run_path / "outputs",
+                                {bid: str(read["reading"].get("text") or "") for bid, read in self._readers.items()},
+                                {bid: read["ocr"] for bid, read in self._readers.items()},
+                                document_wording(content_blocks(ir)))
+        self.state["picture_corrections"] = result.get("summary", {})
+        self._save()
+        if result.get("changed"):
+            await rebuild(ir)
+
+    def _lettering_verdicts(self, pictures):
+        """Each of these pictures' delivered lettering against its two other readers; none for one never read."""
+        from app.pipeline.picture_votes import judge_lettering
+
+        readers = getattr(self, "_readers", None) or {}
+        independent = self.config.review_vlm.model != self.config.vlm.model
+        return {b.block_id: judge_lettering(self._lettering.get(b.block_id) or [],
+                                            str(readers[b.block_id]["reading"].get("text") or ""),
+                                            readers[b.block_id]["ocr"], independent=independent)
+                for b in pictures if b.block_id in readers}
+
+    @staticmethod
+    def _lettering_hold(verdict):
+        """(failure kind, remark) for a picture its other readers do not confirm; None for one they do."""
+        if verdict["status"] == "disputed":
+            return "reading_disagreement", "Another reader reads delivered lettering otherwise: " + "; ".join(
+                f"{d['delivered_line']} -> " + " / ".join(
+                    read.replace("\n", " ") for read in (d["second_reading"], d["ocr"]) if read)
+                for d in verdict["disputed"])
+        if verdict["status"] == "unread":
+            return "unread_lettering", ("Delivered lettering was not read a second time: "
+                                        "no other reader read a line of it alike.")
+        return None
+
+    def _hold_unconfirmed_lettering(self, blocks, review, record):
+        """After a page audit, a picture three readers read is still judged on their readings.
+
+        A model finding nothing to object to does not overrule a line another reader reads otherwise.
+        """
+        verdicts = self._lettering_verdicts([b for b in blocks if b.type == BlockType.IMAGE])
+        if not verdicts:
+            return
+        record["picture_lettering"] = verdicts
+        for finding in review.blocks:
+            held = finding.block_id in verdicts and self._lettering_hold(verdicts[finding.block_id])
+            if not held:
+                continue
+            finding.status, finding.context_complete, finding.observation = "needs_review", False, held[1][:700]
+            review.source_complete = False
+            review.issues = (review.issues + [finding.block_id + ": " + held[1][:300]])[:30]
+            record["image_issues"] = [i for i in record["image_issues"] if i["block_id"] != finding.block_id] + [
+                {"block_id": finding.block_id, "failure_kind": held[0], "detail": held[1][:500]}]
+
+    def _cross_read_review(self, page, ir, inventory, run_path, record, bundle):
+        """Certify a Word page holding pictures with no model call, or hand it back (None) to the page audit.
+
+        Its text and tables are proven by the text layer, as on a page without pictures. Each
+        picture is judged on its own lettering, line by line, against the two other readers. A
+        picture with no lettering has nothing to compare, and a page whose text the text layer
+        cannot prove has something a program cannot explain: both go to the model as before.
+        """
+        from app.pipeline.native_page_check import document_source_text
+
+        readers = getattr(self, "_readers", None)
+        blocks = inventory.blocks(page, ir)
+        pictures = [b for b in blocks if b.type == BlockType.IMAGE]
+        if (readers is None or not pictures or any(b.block_id not in readers for b in pictures)
+                or any("word_source" not in b.payload or b.payload.get("agentic_gap") for b in blocks)):
+            return None
+        try:
+            scope = self.build_page_review_input(page, ir, inventory, run_path)
+        except ValueError:
+            return None
+        verdicts = self._lettering_verdicts(pictures)
+        if any(verdict["status"] == "nothing" for verdict in verdicts.values()):
+            return None
+        text_blocks = [b for b in blocks if b not in pictures]
+        evidence = self._native_text_evidence(inventory)
+        nearby = [b for neighbor in (page - 1, page + 1) if neighbor in inventory.pages
+                  for b in inventory.blocks(neighbor, ir) if b not in blocks and b.type != BlockType.IMAGE]
+        payload = scope["payload"]
+        reason = evidence.check(page, text_blocks, inventory.mapping, documents=payload["delivered_documents"],
+                                chunks=payload["delivered_chunks"], chunks_required=payload["chunks_required"],
+                                nearby=nearby, document_text=document_source_text(content_blocks(ir)),
+                                expected_pictures=len(pictures),
+                                picture_text="\n".join(line for b in pictures
+                                                       for line in self._lettering.get(b.block_id) or []))
+        self.state.setdefault("native_text_checks", {})[str(page)] = (reason or "pass")[:300]
+        if reason:
+            return None
+        matched = "Native Word text matches the Word-rendered page text layer and its delivered documents and chunks."
+        findings, issues, image_issues = [], [], []
+        for block in blocks:
+            verdict = verdicts.get(block.block_id)
+            held = verdict and self._lettering_hold(verdict)
+            if not held:
+                findings.append(BlockReview(block_id=block.block_id, status="verified", context_complete=True,
+                                            observation=matched if verdict is None else ""))
+                continue
+            kind, issue = held
+            findings.append(BlockReview(block_id=block.block_id, status="needs_review", context_complete=False,
+                                        observation=issue[:700]))
+            issues.append(block.block_id + ": " + issue[:300])
+            image_issues.append({"block_id": block.block_id, "failure_kind": kind, "detail": issue[:500]})
+        review = PageReview(blocks=findings, source_complete=not issues, reading_order_correct=True, issues=issues[:30],
+                            observation="Text matched by string comparison; each picture's lettering judged line by "
+                                        "line against a second reading and OCR; no page audit.")
+        record.clear()
+        record.update(page_idx=page, fingerprint=scope["fingerprint"], scoped_fingerprint=scope["scoped_fingerprint"],
+                      images=scope["evidence"] + [self._native_text_proof(page, text_blocks, inventory, run_path, evidence)],
+                      delivery_sha256=bundle, reviewed_delivery_sha256=bundle,
+                      block_ids=[b.block_id for b in blocks], declared_gap_ids=[], review=review.model_dump(),
+                      image_issues=image_issues, picture_lettering=verdicts,
+                      picture_readings={b.block_id: readers[b.block_id]["reading"] for b in pictures})
+        self._record(record, "needs_review" if issues else "verified", CROSS_READ_HELD if issues else CROSS_READ_MATCH)
+        return record
 
     async def _audit_page_contract(self, payload, images, depth=0):
         from app.pipeline.image_reading import ReadingFormatError, read_contract
@@ -790,6 +1056,9 @@ class DocumentReview(AgenticRepair):
         if self.limits.mode != "off" and (native := self._native_text_review(page, ir, inventory, run_path,
                                                                              record, bundle)):
             return native
+        if self.limits.mode != "off" and (read := self._cross_read_review(page, ir, inventory, run_path,
+                                                                           record, bundle)):
+            return read
         exhausted = self.state["usage"]["model_calls"] >= self.limits.max_model_calls or self._remaining() <= 0
         if exhausted and record.get("reason") and not record.get("review") and record.get("delivery_sha256") == bundle:
             return record
@@ -846,7 +1115,9 @@ class DocumentReview(AgenticRepair):
             self._record(record, "not_reviewed", "review_disabled")
             return record
         try:
-            readings = await self._word_picture_readings(blocks, inventory)
+            # Pictures three readers already read are judged on those readings below; the audit adds no fourth.
+            readings = ({} if getattr(self, "_readers", None) is not None
+                        else await self._word_picture_readings(blocks, inventory))
             record["word_image_readings"] = {bid: item.model_dump() for bid, item in readings.items()}
             if readings:
                 from app.pipeline.image_source_review import RELATION_AUDIT_INSTRUCTIONS
@@ -916,6 +1187,7 @@ class DocumentReview(AgenticRepair):
                                             "reading_disagreement" if reading.complete or differs else "unreadable_text",
                             "detail": issue[:500]})
             await self._check_lettering(readings, review, inventory, record)
+            self._hold_unconfirmed_lettering(blocks, review, record)
             existing = {item["block_id"] for item in record["image_issues"]}
             for finding in review.blocks:
                 block = next(b for b in blocks if b.block_id == finding.block_id)
@@ -1133,10 +1405,7 @@ class DocumentReview(AgenticRepair):
         directory = run_path / "agentic"
         directory.mkdir(parents=True, exist_ok=True)
         self.state_path = directory / "review_state.json"
-        if source_path is None:
-            source_path = next((settings.get_doc_path(ir.doc_id) / "source").glob("original.*"), None)
-            if source_path is None and Path(ir.source.path).is_file():
-                source_path = Path(ir.source.path)
+        source_path = self._source_file(ir, source_path)
         source_sha = hashlib.sha256(source_path.read_bytes()).hexdigest() if source_path and source_path.is_file() else None
         from app.pipeline.document_recovery import SKILLS
         skill_hash = digest([(str(p.relative_to(SKILLS)), p.read_text()) for p in sorted(SKILLS.glob("*/SKILL.md"))])
@@ -1156,6 +1425,7 @@ class DocumentReview(AgenticRepair):
                           "usage": {"model_calls": 0, "seconds": 0.0, "tokens": 0, "actions": 0},
                           "calls": [], "events": [], "pages": {}, "repairs": {},
                           "repair_completed": [], "repair_reports": {}}
+        self._adopt_read_ahead(directory)
         self._save()
         working = ir.model_copy(deep=True)
         changed = False
@@ -1208,8 +1478,12 @@ class DocumentReview(AgenticRepair):
         for page in inventory.pages:
             self.state["pages"].setdefault(str(page), {"page_idx": page, "status": "not_reviewed", "reason": "queued"})
         self._save()
+        # Three readers settle a Word document's pictures: nothing is repaired, what they dispute is reported.
+        self._readers = None
+        across = self._reads_across(working, inventory)
         recovery_runner = (RecoveryController(self, inventory, run_path, rebuild, parse_cache_path)
-                           if self.limits.recovery_enabled and rebuild and self.limits.mode != "off" else None)
+                           if self.limits.recovery_enabled and rebuild and self.limits.mode != "off" and not across
+                           else None)
         self._reserve = (0, self.limits.max_seconds * self.limits.recovery_reserve_share) if recovery_runner else None
         self._protected_budget = (0, 0)
         self._phase = "audit"
@@ -1219,8 +1493,10 @@ class DocumentReview(AgenticRepair):
                 await progress({"phase": "source_review", "total": len(order), "completed": completed,
                                 "current": {"page_idx": page}, "message": "Reviewing source against final documents and chunks"})
 
+        if across:
+            await self._cross_read(working, inventory, run_path, rebuild, progress)
         # Repairs wait until every source page has had its first audit, so no page changes under another's.
-        repairs_follow = self.limits.recovery_enabled or not rebuild or self.limits.mode == "off"
+        repairs_follow = self.limits.recovery_enabled or not rebuild or self.limits.mode == "off" or across
         if repairs_follow:
             await self._inspect_pages(order, working, inventory, run_path, reviewing)
         for completed, page in enumerate([] if repairs_follow else order):
@@ -1239,7 +1515,7 @@ class DocumentReview(AgenticRepair):
             # Repair success is not final delivery approval.
             await self._inspect(page, working, inventory, run_path)
         self._phase = "recovery"
-        if self.limits.recovery_enabled and rebuild and self.limits.mode != "off":
+        if recovery_runner:
             if progress:
                 await progress({"phase": "recovery", "message": "Agent selecting source recovery tools"})
             working = await recovery_runner.run(working)
@@ -1306,13 +1582,17 @@ class DocumentReview(AgenticRepair):
                   "usage": self.state["usage"], "budget": self.state["budget"],
                   "scheduler_version": SCHEDULER_VERSION,
                   "timing": timing_summary(self.state["calls"]), "repairs": self.state["repair_reports"],
-                  "recovery": self.state.get("recovery", {})}
+                  "recovery": self.state.get("recovery", {}),
+                  # Readings made beside the drafts are this review's work too, though not on its clock.
+                  "read_ahead": self.state.get("read_ahead", {}),
+                  "picture_corrections": self.state.get("picture_corrections", {})}
         report["summary"] = coverage_summary(report)
         atomic_write_json(run_path / "outputs/review_coverage.json", report, ensure_ascii=False, indent=2)
         atomic_write_json(run_path / "outputs/agentic_report.json", {
             "mode": self.limits.mode, "version": REVIEW_VERSION, "review": report["summary"],
             "usage": report["usage"], "budget": report["budget"], "timing": report["timing"],
             "repairs": report["repairs"], "recovery": report["recovery"],
+            "read_ahead": report["read_ahead"], "picture_corrections": report["picture_corrections"],
         }, ensure_ascii=False, indent=2)
         self._save()
         if progress:

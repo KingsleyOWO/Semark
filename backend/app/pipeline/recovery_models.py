@@ -235,6 +235,18 @@ RECOVERY_INSTRUCTIONS = {
         "Put the visible description in text, not only in observation; complete=true requires nonempty text. "
         "Return transcription for images with labels, captions or body text, preserving all of them."
     ),
+    # Lettering only, and never an empty answer for one unreadable footnote: of 62 pictures the
+    # instruction above left 28 unread ("text=''") and spent 1.6k-3.2k thinking tokens on each (2026-12-23).
+    "transcribe_picture": (
+        "Transcribe the lettering of each supplied original picture, one item per source_id in supplied order. "
+        "No previous transcription is supplied. Copy every line you can read, one printed line per line of text, "
+        "top to bottom and left to right. Read small text character by character and keep the exact wording, names, "
+        "digits, punctuation and units. Do not fix grammar and do not complete or guess a word from context: where a "
+        "character or word cannot be read, write [?] in its place and go on with the rest. Never leave text empty "
+        "because part of the picture is unreadable. Set complete=false when anything was left as [?] or left out, and "
+        "name that part in observation (one short sentence). For a picture with no lettering at all set "
+        "kind=visual_summary and describe what is visible in text."
+    ),
     "read_source": (
         "Read the original native materials for ONE source page. The supplied source IDs are the ONLY targets. "
         "Return exactly one item per source_id, in the supplied order. Image labels identify each material; "

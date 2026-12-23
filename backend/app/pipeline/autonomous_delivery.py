@@ -23,16 +23,24 @@ from app.pipeline.review_policy import (
 # for everything stood on 4 of 29 pictures with a real error (2026-12-22). No check covers how a
 # diagram's parts connect: a flowchart passed with two branches under the wrong law.
 IMAGE_LABELS = {
-    "zh-TW": {"second_reading": "〔圖片內容：自動辨識；文字與第二次讀圖相符〕",
+    "zh-TW": {"lettering_match": "〔圖片內容：自動辨識；文字與第二次讀圖或文字辨識相符〕",
+              "lettering_partial": "〔圖片內容：自動辨識；部分文字與第二次讀圖或文字辨識相符，其餘未核對〕",
+              "second_reading": "〔圖片內容：自動辨識；文字與第二次讀圖相符〕",
               "page_review": "〔圖片內容：自動辨識；對照原頁複查未發現錯誤〕",
               "unverified": "〔圖片內容：自動辨識，未核對〕",
               "connections": "；連線關係請對照原圖"},
-    "en": {"second_reading": "[Image content: automatic reading; lettering matches a second reading]",
+    "en": {"lettering_match": "[Image content: automatic reading; lettering matches a second reading or OCR]",
+           "lettering_partial": ("[Image content: automatic reading; part of the lettering matches a second reading "
+                                 "or OCR, the rest is unchecked]"),
+           "second_reading": "[Image content: automatic reading; lettering matches a second reading]",
            "page_review": "[Image content: automatic reading; no error found against the source page]",
            "unverified": "[Image content: automatic reading, not verified]",
            "connections": "; check its connections against the original"},
 }
 _CONNECTED_TYPES = {"flowchart", "org_chart", "diagram"}
+# Pages whose Word text the text layer proved with no model: alone, or beside pictures judged on their lettering.
+_TEXT_LAYER_REASONS = {"native_word_text_layer_match", "native_text_and_picture_lettering_match",
+                       "picture_lettering_unconfirmed"}
 # Gaps (unreadable regions), invalid evidence and missing context still exclude.
 _UNVERIFIED_PICTURE_REASONS = {"content_or_context_unverified", "source_not_mapped"}
 # A recovered picture's own words about it (image_recovery, image_refinement, a delivery patch's
@@ -420,7 +428,7 @@ def block_evidence(ir, eligible, pictures, records, pages, rendered, asset_recor
         evidence.update(dict.fromkeys(ids, found))
     for bid in eligible - evidence.keys():
         reasons = {pages.get(index, {}).get("reason") for index in records.get(bid, {}).get("source_pages", [])}
-        evidence[bid] = "source_text" if reasons == {"native_word_text_layer_match"} else "page_review"
+        evidence[bid] = "source_text" if reasons and reasons <= _TEXT_LAYER_REASONS else "page_review"
     return {bid: found for bid, found in evidence.items() if bid in eligible}
 
 

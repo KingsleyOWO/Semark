@@ -98,6 +98,8 @@ class PipelineContext:
     cache_hits: dict[str, bool] = field(default_factory=dict)
     # When the running stage began; stage durations count against the document's time limit.
     stage_started: float = 0.0
+    # The review's second readings of the pictures, started with the drafts on the review's own machine.
+    reading_ahead: asyncio.Task | None = None
 
 
 @dataclass
@@ -247,6 +249,11 @@ class PipelineOrchestrator:
                     error="Pipeline was canceled",
                     stats=ctx.stage_stats,
                 )
+            finally:
+                # A run that failed or was cancelled must not leave pictures reading in the background.
+                if ctx.reading_ahead and not ctx.reading_ahead.done():
+                    ctx.reading_ahead.cancel()
+                await self._finish_reading_ahead(ctx)
 
     async def _run_stages(
         self,
@@ -456,6 +463,9 @@ class PipelineOrchestrator:
                 stats,
             )
 
+        # The drafting model and the review model are two machines: one need not wait for the other.
+        ctx.reading_ahead = asyncio.create_task(
+            DocumentReview(ctx.config).read_ahead(ctx.document_ir.model_copy(deep=True), ctx.run_path))
         result = await stage.run(
             doc_id=ctx.doc_id,
             run_id=ctx.run_id,
@@ -470,6 +480,13 @@ class PipelineOrchestrator:
         if not result.success:
             raise RuntimeError(f"Enrich failed: {result.error}")
         return result.stats
+
+    @staticmethod
+    async def _finish_reading_ahead(ctx: PipelineContext) -> None:
+        """Wait for the pictures read beside the drafts. What failed there the review reads itself."""
+        task, ctx.reading_ahead = ctx.reading_ahead, None
+        if task:
+            await asyncio.gather(task, return_exceptions=True)
 
     async def _run_package(
         self,
@@ -535,6 +552,7 @@ class PipelineOrchestrator:
                 ctx.run_id, StageName.CHUNK, {"progress": progress},
             )
 
+        await self._finish_reading_ahead(ctx)
         ctx.document_ir, review = await DocumentReview(ctx.config).run(
             ctx.document_ir, ctx.run_path, parse_cache_path=ctx.parse_cache_path,
             rebuild=rebuild, progress=review_progress, elapsed_seconds=self._elapsed_before_review(ctx),

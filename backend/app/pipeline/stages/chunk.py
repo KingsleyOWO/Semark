@@ -32,6 +32,28 @@ _CJK_RANGES = (
 )
 
 
+# Where a sentence ends: its mark, or a line's end. A full stop after a digit is a decimal point or a list number.
+_SENTENCE_END = re.compile(r"[。！？；;\n]|(?<=[^\d\s])[.!?](?=\s)\s*")
+_FIGURE_AT_THE_END = re.compile(r"\d[\d.,]*\s*$")
+
+
+def _split_point(window: str) -> int:
+    """How much of ``window``, the most one part may hold, the part takes.
+
+    Up to the last sentence end in its later half. Failing that up to the last space, though not
+    one that parts a figure from its unit: text that puts a space on either side of every number
+    was cut between a figure and its unit, as 「…市場規模達 2600 」 and 「萬元」 (2026-12-23).
+    """
+    half = len(window) // 2
+    ends = [found.end() for found in _SENTENCE_END.finditer(window)]
+    if ends and ends[-1] > half:
+        return ends[-1]
+    spaces = [found.end() for found in re.finditer(r"\s+", window)]
+    cut = spaces[-1] if spaces and spaces[-1] > half else len(window)
+    figure = _FIGURE_AT_THE_END.search(window[:cut])
+    return figure.start() if figure and figure.start() > half else cut
+
+
 def estimate_tokens(text: str) -> int:
     """
     Estimate embedder token count for mixed CJK/non-CJK text.
@@ -252,9 +274,7 @@ class ChunkStage:
                         high = middle - 1
                 end = low
                 if end < len(chunk.content):
-                    boundaries = list(re.finditer(r"[。！？\n;]|\s+", chunk.content[start:end]))
-                    if boundaries and boundaries[-1].end() > (end - start) // 2:
-                        end = start + boundaries[-1].end()
+                    end = start + _split_point(chunk.content[start:end])
                 parts.append(chunk.content[start:end])
                 if end == len(chunk.content):
                     break

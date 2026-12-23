@@ -76,6 +76,12 @@ def _text(element) -> str:
     return " ".join(" ".join(p.split()) for p in paragraphs if p.strip())
 
 
+# Column names written for a chart, which prints none; the native text check does not look for them in print.
+ITEM, VALUE, SERIES, SIZE = "項目", "數值", "數列", "大小"
+UNNAMED_SERIES = SERIES + " {}"
+GENERATED_COLUMN_NAMES = (ITEM, VALUE, SERIES, SIZE, "X", "Y")
+
+
 def _chart(root) -> Chart | None:
     from_1904 = root.find(C + "date1904")
     epoch = datetime(1904, 1, 1) if from_1904 is not None and from_1904.get("val", "1") in ("1", "true") \
@@ -83,7 +89,7 @@ def _chart(root) -> Chart | None:
     series = []
     nodes = list(root.iter(C + "ser"))
     for number, node in enumerate(nodes, 1):
-        name = " ".join(_points(node.find(C + "tx"), epoch)) or (f"數列 {number}" if len(nodes) > 1 else "數值")
+        name = " ".join(_points(node.find(C + "tx"), epoch)) or (UNNAMED_SERIES.format(number) if len(nodes) > 1 else VALUE)
         points = node.find(C + "xVal") is not None
         across = _points(node.find(C + ("xVal" if points else "cat")), epoch)
         values = _points(node.find(C + ("yVal" if points else "val")), epoch)
@@ -98,14 +104,14 @@ def _chart(root) -> Chart | None:
     title = _text(chart.find(C + "title")) if chart is not None else ""
     axes = [text for axis in root.iter(C + "title") if axis.getparent().tag != C + "chart" and (text := _text(axis))]
     if any(points for _, points, _ in series):
-        head = ["數列", "X", "Y"] + (["大小"] if any(len(columns) > 2 for *_, columns in series) else [])
+        head = [SERIES, "X", "Y"] + ([SIZE] if any(len(columns) > 2 for *_, columns in series) else [])
     elif all(columns[0] == series[0][2][0] for *_, columns in series):
         across = series[0][2][0]
-        return Chart(title, [["項目", *(name for name, *_ in series)],
+        return Chart(title, [[ITEM, *(name for name, *_ in series)],
                              *([label, *(columns[1][i] for *_, columns in series)] for i, label in enumerate(across))],
                      axes)
     else:
-        head = ["數列", "項目", "數值"]
+        head = [SERIES, ITEM, VALUE]
     rows = [[name, *point] for name, _, columns in series for point in zip(*columns, strict=True)]
     return Chart(title, [head, *(row + [""] * (len(head) - len(row)) for row in rows)], axes)
 

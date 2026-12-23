@@ -173,7 +173,9 @@ def picture_without_known_fault(page, block_id, names, delivered):
 
 
 def picture_evidence(pages, ids, delivered, read_lines):
-    """What a confirmed picture was checked with: ``second_reading`` or only the ``page_review``.
+    """What a confirmed picture was checked with: its lettering line by line (``lettering_match`` when
+    another reader read every line alike, ``lettering_partial`` when some lines only the draft has), a
+    ``second_reading`` or only the ``page_review``.
 
     A page review is a model finding nothing to object to. A second reading made without seeing
     the delivery is stronger, once every line of it is delivered and every delivered line of
@@ -185,6 +187,11 @@ def picture_evidence(pages, ids, delivered, read_lines):
     from app.pipeline.image_source_review import appears_in
 
     lettering = [line for line in read_lines if normalized_text(line)]
+    for page in pages:
+        for bid in ids:
+            # Judged line by line against a second reading and OCR: see picture_votes.judge_lettering.
+            if judged := ((page.get("picture_lettering") or {}).get(bid) or {}).get("evidence"):
+                return judged
     for page in pages:
         for bid in ids:
             reading = (page.get("word_image_readings") or {}).get(bid) or {}

@@ -699,10 +699,35 @@ def _nested_table_rows(table: Table) -> list[str]:
 GENERATED_TABLE_CAPTION = "Word 表格 {}"
 
 
+# 表 3, 附件二, Table 2: a numbered caption.
+_NUMBERED_TABLE = re.compile(r"(附?表|附件|圖表|Table)[\d一二三四五六七八九十]", re.IGNORECASE)
+# Words of a sentence that discusses a table instead of naming it.
+_POINTS_AT_A_TABLE = ("下表", "上表", "如表", "見表", "詳表", "如下", "如附", "見附", "詳附", "參見", "參照")
+
+
+def _names_a_table(text: str) -> bool:
+    """Whether a line above a table is its name.
+
+    Holding the character 表 is not enough: 「填表日期：…」 is a field of a form and
+    「由下表可知，…」 a sentence about the table (both named tables in a report, 2026-12-23).
+    """
+    compact = text.replace(" ", "")
+    if len(text) > 100 or not any(token in compact for token in ("表", "Table", "附件")):
+        return False
+    if "，" in compact or "。" in compact:
+        return False
+    if _NUMBERED_TABLE.match(compact):
+        return True
+    if any(word in compact for word in _POINTS_AT_A_TABLE):
+        return False
+    # 「經費簡表：單位千元」 names a table and adds a note; 「填表人：…」 has a field's name before its colon.
+    label, colon, _ = re.split(r"([：:])", compact, maxsplit=1) if re.search(r"[：:]", compact) else (compact, "", "")
+    return not colon or label.endswith("表")
+
+
 def _table_caption(recent_texts: list[str], table_count: int) -> str:
     for text in reversed(recent_texts):
-        compact = text.replace(" ", "")
-        if len(text) <= 100 and any(token in compact for token in ("表", "Table", "附件")):
+        if _names_a_table(text):
             return text
     return GENERATED_TABLE_CAPTION.format(table_count)
 

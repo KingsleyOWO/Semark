@@ -148,7 +148,12 @@ def visual_issues(ir: DocumentIR, enrichments: list[dict] | None = None) -> list
 # audits already carry up to seven images, so theirs are sent as stored.
 PICTURE_READING_TASKS = {"verify_native_reading", "read_image_parts", "read_image_parts_alternate",
                          "verify_image_parts", "read_image_relations", "read_image_relations_alternate",
-                         "resolve_image_evidence", "propose_image_edits"}
+                         "resolve_image_evidence", "propose_image_edits", "transcribe_picture"}
+# Copying lettering needs no deliberation. On a 62-picture report (2026-12-23) a reasoning server asked
+# for "low" answered in a quarter of the time (16 s against 68 s for a dense advertisement) with the same
+# main lines; a server that refuses the setting is asked once more without it, and not again.
+PLAIN_READING_TASKS = {"transcribe_picture"}
+PLAIN_READING_EFFORT = "low"
 
 
 def without_echoes(data, request, schema):
@@ -165,6 +170,7 @@ class RegionModel:
     def __init__(self, adapter: VLMAdapter, max_tokens: int):
         self.adapter = adapter
         self.max_tokens = max_tokens
+        self.effort_refused = False  # the server does not take a reasoning effort
 
     async def query(self, task: str, payload: dict, image, schema: type[BaseModel]) -> tuple[dict, int]:
         rules = (
@@ -267,9 +273,20 @@ class RegionModel:
             "messages": [{"role": "system", "content": rules}, {"role": "user", "content": content}],
             "temperature": 0, "max_tokens": limit + self.adapter.thinking_room,
         }
+        offered = task in PLAIN_READING_TASKS and not self.effort_refused
         if self.adapter.config.api_mode == VLMApiMode.OLLAMA:
             kwargs["extra_body"] = {"reasoning_effort": "none"}
-        response = await self.adapter.client.chat.completions.create(**kwargs)
+        elif offered:
+            kwargs["extra_body"] = {"reasoning_effort": PLAIN_READING_EFFORT}
+        try:
+            response = await self.adapter.client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            # Like the drafts: a server that does not take the setting is asked once more without it.
+            if not offered or "extra_body" not in kwargs or "reasoning_effort" not in str(exc):
+                raise
+            self.effort_refused = True
+            del kwargs["extra_body"]
+            response = await self.adapter.client.chat.completions.create(**kwargs)
         self.adapter.note_thinking(response)
         raw = self.adapter._message_text(response.choices[0].message)
         tokens = int(getattr(getattr(response, "usage", None), "total_tokens", 0) or 0)
@@ -306,7 +323,8 @@ def _crop(image: Path, block, directory: Path) -> Path:
 AGENTIC_CALL_TIMEOUT_SECONDS = 300
 
 REVIEW_TASKS = {"verify", "audit_page", "verify_match", "verify_layout", "read_source_alternate",
-                "read_region_alternate", "verify_native_reading", "verify_image_parts", "read_image_parts_alternate", "read_image_relations_alternate", "audit_image_parts"}
+                "read_region_alternate", "verify_native_reading", "verify_image_parts", "read_image_parts_alternate", "read_image_relations_alternate", "audit_image_parts",
+                "transcribe_picture"}
 
 
 class AgenticRepair:

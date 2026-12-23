@@ -250,6 +250,12 @@ class AgenticConfig(BaseModel):
     # A repair starts only where something other than the drafting model says what is wrong
     # (decided 2026-12-22); off, a model plans repairs for every problem a review names.
     repair_needs_evidence: bool = True
+    # A native Word document's pictures are read by three readers (the draft, the review model, PaddleOCR):
+    # the draft is corrected where both others read it otherwise, each picture is judged line by line, and
+    # a page whose text the Word text layer proves gets no page audit and no repair (2026-12-23: one
+    # 61-page report took 5 h 15 min of review, 111 minutes of it on 29 repairs of which none was kept).
+    # Off, or for a PDF, every page is audited by the review model as before.
+    cross_reading: bool = True
 
 
 class PipelineConfig(BaseModel):

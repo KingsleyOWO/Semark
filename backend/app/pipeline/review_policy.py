@@ -144,9 +144,6 @@ def picture_without_known_fault(page, block_id, names, delivered):
     remark on the page naming no block at all finds a wording problem, and the blind
     reading's lettering is delivered or settled for the delivery by OCR.
     """
-    from app.pipeline.content_coverage import normalized_text
-    from app.pipeline.image_source_review import appears_in
-
     review = page.get("review") or {}
     findings = [f for f in review.get("blocks", []) if f.get("block_id") == block_id]
     if not page.get("images") or len(findings) != 1:
@@ -165,11 +162,12 @@ def picture_without_known_fault(page, block_id, names, delivered):
         return False
     # A relationship failure is reported in place of the lettering check; run that check here.
     reading = (page.get("word_image_readings") or {}).get(block_id) or {}
-    if reading.get("complete") and reading.get("kind", "transcription") == "transcription":
+    if reading.get("kind", "transcription") == "transcription":
+        from app.pipeline.document_review import undelivered_lines
         settled = {v.get("reading_line") for v in (page.get("line_adjudications") or {}).get(block_id, [])
                    if v.get("verdict") == "delivery"}
-        if any(normalized_text(line) and not appears_in(line, delivered) and line not in settled
-               for line in str(reading.get("text") or "").splitlines()):
+        if any(line not in settled for line in undelivered_lines(
+                str(reading.get("text") or ""), reading.get("complete"), delivered)):
             return False
     return True
 

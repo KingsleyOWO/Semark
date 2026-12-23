@@ -70,8 +70,9 @@ async def _review(tmp_path, monkeypatch, ocr_lines, *, lettering=LINES, **readin
 
 
 @pytest.mark.asyncio
-async def test_a_picture_whose_second_reading_is_empty_is_not_confirmed(tmp_path, monkeypatch):
-    page, confirmed = await _review(tmp_path, monkeypatch, ["晨光茶坊週年慶"], text="", complete=False,
+@pytest.mark.parametrize("text", ["", "[?]\n[?]花草[?]"])
+async def test_a_picture_whose_second_reading_is_empty_is_not_confirmed(tmp_path, monkeypatch, text):
+    page, confirmed = await _review(tmp_path, monkeypatch, ["晨光茶坊週年慶"], text=text, complete=False,
                                     observation="海報小字過小，無法辨識。")
 
     assert not confirmed
@@ -132,3 +133,32 @@ def test_held_lettering_is_no_repair_job():
 def test_ocr_writing_a_simplified_glyph_contradicts_nothing():
     # PaddleOCR reads 「輕鬆」 as 「輕松」 in an otherwise traditional line.
     assert check_lettering(["輕鬆享受晨光時刻"], ["輕松享受晨光時刻"]) == (True, [])
+
+
+@pytest.mark.asyncio
+async def test_what_an_unfinished_reading_did_read_is_compared(tmp_path, monkeypatch):
+    # Mistral 5 Nano often answers complete=false with most lines read (2 of 4 pictures, 2026-12-23), the
+    # misread headline among them; none of it was compared.
+    page, confirmed = await _review(tmp_path, monkeypatch, [], text="晨光茶坊週年慶\n保健花草茶禮盒", complete=False,
+                                    observation="部分小字無法確定。")
+
+    assert not confirmed
+    assert "reading_disagreement" in {i["failure_kind"] for i in page["image_issues"]}
+
+
+@pytest.mark.asyncio
+async def test_ocr_settles_an_unfinished_reading_for_the_delivery(tmp_path, monkeypatch):
+    page, confirmed = await _review(tmp_path, monkeypatch, LINES, text="晨光茶坊週年慶\n健康花草菜禮盒", complete=False,
+                                    observation="部分小字無法確定。")
+
+    assert confirmed
+    assert page["line_adjudications"]["b0"][0]["verdict"] == "delivery"
+
+
+@pytest.mark.asyncio
+async def test_an_unfinished_reading_that_agrees_as_far_as_it_goes_passes(tmp_path, monkeypatch):
+    # Illegible small print alone is no fault (decided 2026-10-13); a line marked unreadable compares nothing.
+    _, confirmed = await _review(tmp_path, monkeypatch, [], text="晨光茶坊週年慶\n[?]花草[?]禮盒", complete=False,
+                                 observation="部分小字無法確定。")
+
+    assert confirmed

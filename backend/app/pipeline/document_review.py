@@ -37,7 +37,7 @@ OCR_VOTE_POLICY = (
     "the author's typos and variant spellings: never 'correct' it, and do not fail a block for a spelling OCR "
     "confirms. verdict=delivery settles that line as delivered, even where your own reading of it differs. "
     "OCR is evidence, not certification: still check every other part of the picture against the pixels.")
-REVIEW_VERSION = "document-review-20261223.1-lettering-read-twice"
+REVIEW_VERSION = "document-review-20261223.2-lettering-read-twice"
 SCHEDULER_VERSION = "tool-scheduler-20260930.1-complete-tool-budget"
 
 
@@ -220,17 +220,29 @@ def _line_delivered(line, delivered):
     return len(cells) > 1 and all(appears_in(cell, delivered) for cell in cells)
 
 
+def undelivered_lines(text, complete, delivered):
+    """Lines of a blind reading the delivery lacks; an unfinished reading counts for what it did read.
+
+    Mistral 5 Nano answers complete=false with most lines read (2026-12-23). A line it marked
+    unreadable compares nothing.
+    """
+    from app.pipeline.content_coverage import normalized_text
+    from app.pipeline.line_adjudication import UNREADABLE
+    return [line for line in text.splitlines() if normalized_text(line) and (complete or UNREADABLE not in line)
+            and not _line_delivered(line, delivered)]
+
+
 def word_picture_issue(reading, delivered):
     """Blind source reading can reject a caption, never certify it on its own."""
     from app.pipeline.content_coverage import normalized_text
+    if reading.kind == "transcription" and (undelivered_lines(reading.text, reading.complete, delivered)
+                                            or reading.complete and reading.text.strip()
+                                            and not normalized_text(reading.text)):
+        return "Independent original image wording is absent or different in delivery: " + reading.text[:400]
     if not reading.complete:
         return "Independent Word image reading is incomplete: " + reading.observation
     if not reading.text.strip():
         return "Independent Word image reading supplied no content; verification is unavailable."
-    if reading.kind == "transcription":
-        lines = [line for line in reading.text.splitlines() if normalized_text(line)]
-        if not lines or not all(_line_delivered(line, delivered) for line in lines):
-            return "Independent original image wording is absent or different in delivery: " + reading.text[:400]
     return ""
 
 
@@ -511,7 +523,6 @@ class DocumentReview(AgenticRepair):
         Only pictures whose readings disagree with their delivery wait for OCR.
         """
         from app.adapters import ocr
-        from app.pipeline.content_coverage import normalized_text
         from app.pipeline.line_adjudication import adjudicate
 
         if not ocr.ocr_python():
@@ -520,11 +531,10 @@ class DocumentReview(AgenticRepair):
         for block in blocks:
             reading = readings.get(block.block_id)
             source = getattr(inventory, "word_images", {}).get(block.block_id)
-            if not reading or source is None or not reading.complete or reading.kind != "transcription":
+            if not reading or source is None or reading.kind != "transcription":
                 continue
             delivered = self._delivery_cache[0]._block_to_text(block)
-            disputed = [line for line in reading.text.splitlines()
-                        if normalized_text(line) and not _line_delivered(line, delivered)]
+            disputed = undelivered_lines(reading.text, reading.complete, delivered)
             if disputed and (lines := await self._ocr_lines(source, inventory)):
                 votes[block.block_id] = adjudicate(disputed, delivered, lines)
         if votes:
@@ -538,11 +548,10 @@ class DocumentReview(AgenticRepair):
         kept as hashed evidence. Anything else leaves the picture unverified.
         """
         from app.adapters import ocr
-        from app.pipeline.content_coverage import normalized_text
         from app.pipeline.line_adjudication import adjudicate
 
         source = getattr(inventory, "word_images", {}).get(block_id)
-        disputed = [line for line in reading.text.splitlines() if normalized_text(line) and not _line_delivered(line, delivered)]
+        disputed = undelivered_lines(reading.text, reading.complete, delivered)
         if source is None or not disputed or not ocr.ocr_python():
             return False
         lines = await self._ocr_lines(source, inventory)
@@ -573,7 +582,7 @@ class DocumentReview(AgenticRepair):
         both readings share never reached OCR, which was asked only about disagreements (5).
         """
         from app.adapters import ocr
-        from app.pipeline.line_adjudication import check_lettering
+        from app.pipeline.line_adjudication import UNREADABLE, check_lettering
         from app.pipeline.review_policy import picture_without_known_fault
 
         record["review"] = review.model_dump()
@@ -592,7 +601,8 @@ class DocumentReview(AgenticRepair):
                 kind = "ocr_disagreement"
                 issue = "PaddleOCR reads delivered lettering differently: " + "; ".join(
                     f"{d['delivered_line']} -> {d['ocr_reads']}" for d in differs)
-            elif not backed and (reading.kind != "transcription" or not reading.text.strip()):
+            elif not backed and (reading.kind != "transcription" or all(
+                    UNREADABLE in line or not line.strip() for line in reading.text.splitlines())):
                 kind, issue = "unread_lettering", ("Delivered lettering was not read a second time: "
                                                    + reading.observation)
             else:
@@ -844,9 +854,13 @@ class DocumentReview(AgenticRepair):
                         documents=payload["delivered_documents"], chunks=payload["delivered_chunks"]
                         if payload["chunks_required"] else None)
                     issue = relation_issue or word_picture_issue(reading, delivered)
-                    if (issue and not relation_issue and reading.complete and reading.kind == "transcription"
+                    differs = reading.kind == "transcription" and undelivered_lines(
+                        reading.text, reading.complete, delivered)
+                    if (issue and not relation_issue and reading.kind == "transcription"
                             and await self._settle_with_ocr(block.block_id, reading, delivered, inventory, run_path, record)):
-                        issue = ""
+                        differs = []
+                        issue = "" if reading.complete else (
+                            "Independent Word image reading is incomplete: " + reading.observation)
                     if issue:
                         finding.status = "needs_review"
                         finding.context_complete = False
@@ -855,7 +869,7 @@ class DocumentReview(AgenticRepair):
                         review.issues = (review.issues + [finding.block_id + ": " + issue])[:30]
                         record["image_issues"].append({"block_id": finding.block_id,
                             "failure_kind": "image_relationship_mismatch" if relation_issue else
-                                            "unreadable_text" if not reading.complete else "reading_disagreement",
+                                            "reading_disagreement" if reading.complete or differs else "unreadable_text",
                             "detail": issue[:500]})
             await self._check_lettering(readings, review, inventory, record)
             existing = {item["block_id"] for item in record["image_issues"]}

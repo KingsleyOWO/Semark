@@ -95,20 +95,6 @@ These labels speak of the lettering only. Traditional Chinese output uses the eq
 - **OCR is an optional third reader.** If PaddleOCR is available (`SEMARK_OCR_PYTHON_PATH` points at a Python with `paddleocr`), a Word picture's draft is corrected only where the review model and OCR agree; without OCR the lettering is checked but never changed. The default Docker image does not include it.
 - **Screenshots can carry personal data.** Personal-information masking is on by default, but it is a last line of pattern matching; the reliable way is to blank personal content before uploading. See [docs/DEMOS.md](docs/DEMOS.md#screenshots-and-personal-information).
 
-## Changes since v0.4.0
-
-No version has been released after v0.4.0 yet; the main branch already has the following (pipeline v20.40):
-
-- **Three readers for a Word file's pictures.** The review model's second reading, OCR and the draft are compared line by line, and the draft changes only where the other two agree; pages of source text are judged block by block by the program instead of being handed whole to a model. For the same 61-page report the review went from unfinished after more than 5 hours to under a minute.
-- **Pictures kept as drawings.** For a picture Word stores as vectors (EMF, or SVG beside a PNG) the words its page prints are used to check it, and those printed inside its frame that the draft lacks are added to it.
-- **Word parsing.** Charts and SmartArt are read from the data the file stores for them; headings come from outline levels and the file's own table of contents; pictures in a first-page header or footer are parsed; one damaged picture no longer sends the whole file to OCR.
-- **Stricter coverage.** Every line of the source is looked for in the delivery (it used to be 98% of each block), and the final check reads the Word file itself rather than the parse of it.
-- **Labels name the evidence.** Each picture's label says what it was checked with; flowcharts and org charts always carry the note that their connections were not checked.
-- **Repairs need independent evidence.** A repair starts only where there is some (OCR backing another reading, or text in the page's own text layer that was not delivered), and the evidence decides the method instead of a model; a problem without evidence is delivered as it is and labelled not verified.
-- **Other fixes.** A form field is marked required only where the source says so; correct Traditional Chinese characters are no longer rewritten as if they were Simplified; a Chinese address the model translated back from a printed English one is not delivered; no chunk holds only a heading.
-
-Reasons, measurements and limits for each are in [backend/docs/agentic-processing.md](backend/docs/agentic-processing.md) (Traditional Chinese).
-
 ## Supported formats
 
 PDF, DOC/DOCX, PPT/PPTX, XLS/XLSX, ODT/ODP/ODS, HTML, PNG/JPG. Output language can be `auto`, `zh-TW` or `en`; proper nouns can stay in English.
@@ -126,4 +112,4 @@ Semark's own source code is released under the Apache License 2.0; see `LICENSE`
 - [Installation, configuration and deployment](docs/INSTALL.md)
 - [Demo comparisons](docs/DEMOS.md)
 - [Verification and repair: an overview of the current process, then a record of every version](backend/docs/agentic-processing.md) (Traditional Chinese)
-- [Release Notes 2026-10-27 (v0.4.0)](RELEASE_NOTES_20261027.md)
+- [Release Notes 2026-12-24 (v0.5.0)](RELEASE_NOTES_20261224.md)

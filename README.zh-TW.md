@@ -95,20 +95,6 @@ docker compose up --build
 - **OCR 是選配的第三位讀者。** 環境裡有 PaddleOCR 時（`SEMARK_OCR_PYTHON_PATH` 指向裝了 `paddleocr` 的 Python），Word 檔的圖要審查模型和 OCR 讀法一致才會自動改初稿；沒有 OCR 就只核對、不改字。預設的 Docker 映像不含 PaddleOCR。
 - **截圖可能帶出個人資訊。** 「遮蔽個人資訊」預設開啟，但它是樣式比對的最後防線；最可靠的做法是上傳前先把個人內容蓋掉。詳見 [docs/DEMOS.zh-TW.md](docs/DEMOS.zh-TW.md#截圖文件與個人資訊)。
 
-## v0.4.0 之後的變更
-
-主分支在 v0.4.0 之後還沒有發布新的版號，下面這些已經在主分支上（流程版本 v20.40）：
-
-- **Word 的圖由三方讀。** 審查模型重讀、OCR、初稿逐行比對，另外兩方一致才改初稿；原文頁由程式逐段判定，不再整頁交給模型。同一份 61 頁的報告，審查從 5 小時以上還沒做完，降到不到 1 分鐘。
-- **向量畫的圖。** Word 用向量保存的圖（EMF、附 PNG 的 SVG），頁面印出來的字拿來核對；印在圖框裡而初稿沒有的字自動補進那張圖。
-- **Word 解析。** 圖表與 SmartArt 直接讀檔案裡存的資料；標題依大綱層級和文件自己的目錄判定；首頁頁首、頁尾裡的圖也會解析；一張圖損壞時不再讓整份文件改走 OCR。
-- **覆蓋檢查更嚴。** 逐行檢查原文是否交付（原本是每個區塊 98%）；最終檢查直接讀 Word 檔本身，不讀解析結果。
-- **標示寫明證據。** 每張圖的標示說明是用什麼核對的；流程圖、組織圖一律加註連線關係沒有逐條核對。
-- **有獨立證據才修補。** 修補要有獨立證據才啟動（OCR 支持另一次讀圖的寫法，或頁面自己的文字層有字沒交付），用哪個方法由證據決定，不再問模型；沒有證據的問題照原樣交付並標示未核對。
-- **其他修正。** 表單欄位只有來源標明才寫「必填」；正確的繁體字不再被當成簡體改寫；模型把英文地址回譯出來的中文地址不交付；不再有只含標題的 chunk。
-
-每一項的原因、量測與限制見 [backend/docs/agentic-processing.md](backend/docs/agentic-processing.md)。
-
 ## 支援格式
 
 PDF、DOC／DOCX、PPT／PPTX、XLS／XLSX、ODT／ODP／ODS、HTML、PNG／JPG。輸出語言可設為 `auto`、`zh-TW` 或 `en`，專有名詞可保留英文。
@@ -126,4 +112,4 @@ PDF、DOC／DOCX、PPT／PPTX、XLS／XLSX、ODT／ODP／ODS、HTML、PNG／JPG�
 - [安裝、設定與部署](docs/INSTALL.zh-TW.md)
 - [Demo 對照](docs/DEMOS.zh-TW.md)
 - [核對與修復流程（開頭有目前流程的總覽，之後逐版記錄）](backend/docs/agentic-processing.md)
-- [Release Notes 2026-10-27（v0.4.0）](RELEASE_NOTES_20261027.zh-TW.md)
+- [Release Notes 2026-12-24（v0.5.0）](RELEASE_NOTES_20261224.zh-TW.md)

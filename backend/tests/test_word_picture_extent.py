@@ -14,6 +14,8 @@ from docx.shared import Cm
 from PIL import Image
 
 from app.adapters.word import parse_word_document
+from app.models.document_ir import BlockType
+from app.pipeline.stages.normalize import NormalizeStage
 
 GROUP = "{http://schemas.microsoft.com/office/word/2010/wordprocessingGroup}wgp"
 
@@ -24,14 +26,18 @@ def _picture(tmp_path, name="slide.png"):
     return path
 
 
-def _pictures(tmp_path, build):
+def _parsed(tmp_path, build):
     document = Document()
     build(document)
     source = tmp_path / "report.docx"
     document.save(source)
     parsed = parse_word_document(source, tmp_path / "parse")
     assert parsed.success
-    return [item["metadata"] for item in json.loads(parsed.content_list_path.read_text()) if item["type"] == "image"]
+    return json.loads(parsed.content_list_path.read_text())
+
+
+def _pictures(tmp_path, build):
+    return [item["metadata"] for item in _parsed(tmp_path, build) if item["type"] == "image"]
 
 
 def test_a_picture_is_parsed_with_the_size_it_is_displayed_at(tmp_path):
@@ -92,3 +98,15 @@ def test_a_picture_inside_a_group_has_no_size_of_its_own(tmp_path):
     [picture] = _pictures(tmp_path, build)
 
     assert "extent" not in picture
+
+
+def test_the_size_reaches_the_picture_block_the_review_is_given(tmp_path):
+    slide = _picture(tmp_path)
+
+    def build(document):
+        document.add_paragraph("活動成果如下圖。")
+        document.add_paragraph().add_run().add_picture(str(slide), width=Cm(16), height=Cm(9))
+    blocks = [NormalizeStage()._parse_block(item, index) for index, item in enumerate(_parsed(tmp_path, build))]
+
+    [picture] = [block for block in blocks if block.type == BlockType.IMAGE]
+    assert picture.payload["word_source"]["extent"] == [453.5, 255.1]

@@ -1,20 +1,23 @@
 """Source check for native-Word pages without a model call.
 
 The Word->PDF conversion that the source review already makes for its page
-inventory has a born-digital text layer. For a page that holds only native
-Word text and tables, string comparison against that layer proves both sides
-of the page audit: every printed line reached the parse, and every block
-reached the documents and chunks that own it, in source order.
+inventory has a born-digital text layer. For native Word text and tables,
+string comparison against that layer proves both sides of the page audit:
+every printed line reached the parse, and every block reached the documents
+and chunks that own it, in source order.
 
-The check only ever certifies. Any page it cannot prove — pictures, gaps,
-unmatched lines, text that differs from the print, unattributed output — is
-handed back to the model audit unchanged.
+``check`` answers for a whole page: proven, or the first thing it could not
+prove. ``examine`` answers for each block by itself and keeps what the page
+holds beside its blocks (a line or a drawn picture nobody parsed) apart from
+them, so one finding does not fail the paragraphs the print proves word for
+word. Neither ever certifies a picture's content.
 """
 
 import html
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
 from functools import reduce
 from pathlib import Path
 
@@ -31,6 +34,17 @@ from app.pipeline.package_utils import _table_label
 FURNITURE_MIN_PAGES = 3
 # A shorter piece split across a page break could match by coincidence.
 SPLIT_MIN_CHARS = 4
+# Points. Something drawn narrower than this is a rule or a cell border, not a figure.
+SHAPE_MIN_POINTS = 8
+# A page prints a picture's lettering when it has this many of its lines as lines of its own, each
+# long enough not to be met by accident (a year, a count), and at least a third of such lines.
+PRINTED_MIN_LINES = 3
+PRINTED_MIN_CHARS = 4
+PRINTED_SHARE = 3
+
+
+# A chart Word draws from stored data shows bars or lines; the numbers behind them are in the file only.
+CHART_VALUES = "values of a Word chart, taken from the data the file stores; the page does not print: "
 
 
 def _norm(text: str) -> str:
@@ -101,10 +115,24 @@ def _merge_overlap(left: str, right: str) -> str:
     return left + right
 
 
+@dataclass
+class PageProof:
+    """What the text layer could not prove about one page; nothing in it when the page is proven."""
+
+    faults: dict[str, str] = field(default_factory=dict)  # block ID: why that block is not proven
+    loose: list[str] = field(default_factory=list)  # what the page holds or delivers that no block accounts for
+    order: list[str] = field(default_factory=list)  # where the printed or delivered order is not the reading order
+
+    @property
+    def proven(self) -> bool:
+        return not (self.faults or self.loose or self.order)
+
+
 class NativePageText:
     """Normalized printed lines and drawn pictures of every page of a Word-rendered PDF."""
 
     def __init__(self, pdf_path: Path):
+        self._path = pdf_path
         with fitz.open(pdf_path) as document:
             self.lines = [[n for n in (_norm(line) for line in page.get_text().splitlines()) if n]
                           for page in document]
@@ -159,11 +187,38 @@ class NativePageText:
                     return found
         return -1
 
+    def _printed_lines(self, page: int, lettering: Sequence[str]) -> tuple[int, int]:
+        """(how many of a picture's delivered lines the page prints as lines of its own, of how many)."""
+        lines = {n for n in (_norm(line) for entry in lettering for line in str(entry).split("\n"))
+                 if len(n) >= PRINTED_MIN_CHARS}
+        return len(lines.intersection(self.lines[page])), len(lines)
+
+    def prints(self, page: int, lettering: Sequence[str]) -> bool:
+        """Whether the page prints a picture's delivered lettering as text: the picture is drawn there, not painted."""
+        found, of = self._printed_lines(page, lettering)
+        return found >= PRINTED_MIN_LINES and found * PRINTED_SHARE >= of
+
+    def page_printing(self, lettering: Sequence[str], pages: Sequence[int]) -> int | None:
+        """The one page among these that prints a picture's delivered lettering; None when none or two may."""
+        found = {page: self._printed_lines(page, lettering)[0] for page in pages}
+        best = max(found, key=lambda page: found[page], default=None)
+        if best is None or not self.prints(best, lettering):
+            return None
+        if any(count * PRINTED_SHARE > found[best] for page, count in found.items() if page != best):
+            return None
+        return best
+
+    def draws_shapes(self, page: int) -> bool:
+        """Whether the page draws something with an area: a figure, not the rules and borders of a table."""
+        with fitz.open(self._path) as document:
+            return any(min(drawing["rect"].width, drawing["rect"].height) > SHAPE_MIN_POINTS
+                       for drawing in document[page].get_drawings())
+
     def check(self, page: int, blocks: list[Block], mapping: dict[str, list[int]], *,
               documents: list[dict], chunks: list[dict], chunks_required: bool,
               nearby: Sequence[Block] = (), document_text: str = "", expected_pictures: int = 0,
               picture_text: str = "") -> str | None:
-        """None when the page is proven; otherwise why the model audit must decide.
+        """None when the page is proven; otherwise the first thing that could not be.
 
         ``document_text`` is the whole document's normalized source; a package
         label around text from any page of it is scaffolding, not invented output.
@@ -177,30 +232,74 @@ class NativePageText:
             return "page_has_no_blocks"
         if any(b.type == BlockType.IMAGE for b in blocks):
             return "page_has_picture_blocks"
-        if bad := next((b for b in blocks if not _is_plain_native(b)), None):
-            return f"{bad.block_id}: not a plain native Word block"
-        if len(self.unparsed_pictures[page]) > expected_pictures:
-            return f"{len(self.unparsed_pictures[page])} drawn picture(s) on the page, {expected_pictures} parsed"
+        for _, block_id, why in self._findings(page, blocks, mapping, documents, chunks, chunks_required,
+                                               nearby, document_text, expected_pictures, picture_text):
+            return f"{block_id}: {why}" if block_id else why
+        return None
+
+    def examine(self, page: int, blocks: list[Block], mapping: dict[str, list[int]], *,
+                documents: list[dict], chunks: list[dict], chunks_required: bool,
+                nearby: Sequence[Block] = (), document_text: str = "", expected_pictures: int | None = 0,
+                picture_text: str = "") -> PageProof:
+        """Everything on the page that could not be proven, each block by itself.
+
+        Takes what ``check`` takes, for the page's text and table blocks. A block fails for its own
+        reason only. A page with no block of its own is proven when all it prints belongs to its
+        neighbours (the last line of a table row) or is nothing at all. ``expected_pictures`` is
+        None for a page holding a picture drawn in parts, where a count of what is drawn says nothing.
+        """
+        proof = PageProof()
+        for kind, block_id, why in self._findings(page, blocks, mapping, documents, chunks, chunks_required,
+                                                  nearby, document_text, expected_pictures, picture_text):
+            if kind == "fault":
+                proof.faults.setdefault(block_id, why)
+            elif kind == "order":
+                proof.order.append(f"{block_id}: {why}" if block_id else why)
+            else:
+                proof.loose.append(why)
+        return proof
+
+    def _findings(self, page: int, blocks: list[Block], mapping: dict[str, list[int]], documents: list[dict],
+                  chunks: list[dict], chunks_required: bool, nearby: Sequence[Block], document_text: str,
+                  expected_pictures: int | None, picture_text: str) -> Iterator[tuple[str, str | None, str]]:
+        """What cannot be proven, as the page is gone through: (fault | loose | order, block ID, why)."""
+        failed: set[str] = set()
+
+        def fault(block: Block, why: str) -> tuple[str, str, str]:
+            failed.add(block.block_id)
+            return "fault", block.block_id, why
+
+        for block in blocks:
+            if not _is_plain_native(block):
+                yield fault(block, "not a plain native Word block")
+        if expected_pictures is not None and len(self.unparsed_pictures[page]) > expected_pictures:
+            yield "loose", None, f"{len(self.unparsed_pictures[page])} drawn picture(s) on the page, {expected_pictures} parsed"
         for block in blocks:
             pages = mapping.get(block.block_id) or []
-            if not pages or pages != list(range(pages[0], pages[-1] + 1)):
-                return f"{block.block_id}: no contiguous source pages"
+            if block.block_id not in failed and (not pages or pages != list(range(pages[0], pages[-1] + 1))):
+                yield fault(block, "no contiguous source pages")
 
         # Source side: each block is printed where it is mapped, in reading order.
         text = self._text[page]
         cursor = 0
         for block in sorted(blocks, key=lambda b: (b.reading_order, b.block_id)):
+            if block.block_id in failed:
+                continue
             pieces = block_pieces(block)
-            for piece in pieces:
-                if not self._printed(piece, mapping[block.block_id]) and not _written_by_the_adapter(block, piece):
-                    return f"{block.block_id}: not printed on its source page(s): {piece[:40]}"
+            missing = next((piece for piece in pieces if not self._printed(piece, mapping[block.block_id])
+                            and not _written_by_the_adapter(block, piece)), None)
+            if missing is not None:
+                yield fault(block, (CHART_VALUES if block.payload["word_source"].get("chart")
+                                    else "not printed on its source page(s): ") + missing[:40])
+                continue
             # A text box or a chart is a drawing: where the page prints its words says nothing about its place.
             drawn = any(block.payload["word_source"].get(key) for key in ("text_box", "chart"))
             if pieces and len(mapping[block.block_id]) == 1 and not drawn:
                 found = self._position(pieces[0], text, cursor)
                 if found < 0:
-                    return f"{block.block_id}: printed out of reading order"
-                cursor = found
+                    yield "order", block.block_id, "printed out of reading order"
+                else:
+                    cursor = found
 
         # Every printed line belongs to this page's blocks (or a neighbour's, at a boundary).
         owned = [p for b in [*blocks, *nearby] for p in (*block_pieces(b), *block_notes(b))]
@@ -209,41 +308,47 @@ class NativePageText:
         for line in self.lines[page]:
             if self._furniture(line) or line in joined or any(line in piece for piece in owned) or line in lettering:
                 continue
-            return f"printed line not in the parse: {line[:40]}"
+            yield "loose", None, f"printed line not in the parse: {line[:40]}"
 
         # Delivery side: each block reaches the documents and chunks that own it.
         ids = {b.block_id for b in blocks}
         source = document_text or "".join(owned)
         # A line with no letter or digit (a rule, a mark for unread lettering) delivers nothing.
-        unbound = [d for d in documents if d.get("binding", "").startswith("unbound")
-                   and ids.intersection(d.get("block_ids", [])) and _norm(d.get("text", ""))
-                   and not _is_scaffold(_norm(d.get("text", "")), source)]
-        if unbound:
-            return "delivered output not traceable to a source block: " + _norm(unbound[0].get("text", ""))[:40]
+        for item in documents:
+            if (item.get("binding", "").startswith("unbound") and ids.intersection(item.get("block_ids", []))
+                    and _norm(item.get("text", "")) and not _is_scaffold(_norm(item.get("text", "")), source)):
+                yield "loose", None, "delivered output not traceable to a source block: " + _norm(item.get("text", ""))[:40]
         files: dict[str, list[dict]] = {}
         for paragraph in documents:
             files.setdefault(paragraph.get("file", ""), []).append(paragraph)
         for block in blocks:
+            if block.block_id in failed:
+                continue
             owned_files = ["".join(_norm(p.get("text", "")) for p in paragraphs
                                    if block.block_id in p.get("block_ids", []))
                            for paragraphs in files.values()]
-            for piece in block_pieces(block):
-                if not any(piece in delivered for delivered in owned_files):
-                    return f"{block.block_id}: not delivered in its documents: {piece[:40]}"
-            if chunks_required:
+            pieces = block_pieces(block)
+            if missing := next((piece for piece in pieces if not any(piece in d for d in owned_files)), None):
+                yield fault(block, f"not delivered in its documents: {missing[:40]}")
+            elif chunks_required:
                 own = [_norm(c.get("content", "")) for c in chunks if block.block_id in c.get("block_ids", [])]
                 # A long cell runs over several chunks, each repeating the end of the one before.
                 spans = own + [_merge_overlap(a, b) for a, b in zip(own, own[1:])] + [reduce(_merge_overlap, own, "")]
-                for piece in block_pieces(block):
-                    if not any(piece in span for span in spans):
-                        return f"{block.block_id}: not delivered in its chunks: {piece[:40]}"
+                if missing := next((piece for piece in pieces if not any(piece in span for span in spans)), None):
+                    yield fault(block, f"not delivered in its chunks: {missing[:40]}")
         order = {b.block_id: b.reading_order for b in blocks}
         for paragraphs in files.values():
-            # A line several blocks write alike (a table's label) is not where its block stands.
+            # A line several blocks write alike (a table's label) is not where its block stands. Nor is the
+            # document's title, which a file opens with wherever the source prints it.
             seen = [p["block_ids"][0] for p in paragraphs
                     if len(p.get("block_ids", [])) == 1 and p["block_ids"][0] in order
-                    and not p.get("binding", "").startswith(("ambiguous", "unbound"))]
+                    and not p.get("binding", "").startswith(("ambiguous", "unbound"))
+                    and not (p.get("paragraph") == 0 and p.get("text", "").startswith("# "))]
             firsts = list(dict.fromkeys(seen))
             if [order[b] for b in firsts] != sorted(order[b] for b in firsts):
-                return "delivered out of reading order"
-        return None
+                yield "order", None, "delivered out of reading order"
+                break
+        # Nothing parsed and no words printed: an empty page, unless a figure is drawn on it.
+        if (not blocks and not expected_pictures and all(self._furniture(line) for line in self.lines[page])
+                and self.draws_shapes(page)):
+            yield "loose", None, "the page draws shapes and holds no parsed block"

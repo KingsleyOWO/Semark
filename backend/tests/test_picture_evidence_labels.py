@@ -84,6 +84,6 @@ def test_the_labels_exist_in_both_languages_for_every_evidence():
     from app.pipeline.autonomous_delivery import IMAGE_LABELS
 
     assert {name: set(labels) for name, labels in IMAGE_LABELS.items()} == {
-        "zh-TW": {"lettering_match", "lettering_partial", "second_reading", "page_review", "unverified", "connections"},
-        "en": {"lettering_match", "lettering_partial", "second_reading", "page_review", "unverified", "connections"}}
+        language: {"lettering_match", "lettering_partial", "lettering_printed", "no_lettering", "second_reading",
+                   "page_review", "unverified", "connections"} for language in ("zh-TW", "en")}
     assert not any("已核對" in label.replace("未核對", "") for label in IMAGE_LABELS["zh-TW"].values())

@@ -39,6 +39,14 @@ def word_block_pages(block, texts):
     return indices
 
 
+def _chart_title(block):
+    """The title a Word chart prints, as page text has it; "" for any other block."""
+    if not (block.payload.get("word_source") or {}).get("chart"):
+        return ""
+    caption = block.payload.get("table_caption") or ""
+    return normalized_text(plain_text(caption if isinstance(caption, str) else " ".join(map(str, caption))))
+
+
 def _image_data(blob):
     with open_picture(blob) as image:
         if image.width * image.height > 20_000_000:
@@ -82,10 +90,14 @@ def word_image_matches(blocks, source, pdf_path, *, evidence_dir=None):
 
     document = open_word(source)
     sources, by_rel, evidence = {}, {}, {}
+    # A picture of a header or footer is named by that part, in numbers of its own.
+    holders = {str(part.partname): part for part in document.part.package.iter_parts()} if any(
+        b.payload["word_source"].get("part") for b in eligible) else {}
     for block in eligible:
         meta = block.payload["word_source"]
-        rel = meta["rel_id"]
-        part = document.part.related_parts.get(rel)
+        holder = holders.get(meta["part"]) if meta.get("part") else document.part
+        rel = (meta.get("part"), meta["rel_id"])
+        part = holder.related_parts.get(rel[1]) if holder is not None else None
         if not part or not hasattr(part, "blob"):
             continue
         blob = part.blob
@@ -213,6 +225,10 @@ def locate_word_blocks(blocks, texts, *, image_matches=None, overrides=None):
             options = [i for i, page in enumerate(texts) if text and text in page]
             pages = word_block_pages(block, texts)
             method = "source_text"
+            if not pages and not options and (title := _chart_title(block)):
+                # A chart prints its title, not the values Word stores for it.
+                options = [i for i, page in enumerate(texts) if title in page]
+                pages, method = options if len(options) == 1 else [], "chart_title"
         candidates[bid] = options
         if bid in overrides:
             pages, method = overrides[bid], "verified_source_override"
@@ -232,10 +248,11 @@ def locate_word_blocks(blocks, texts, *, image_matches=None, overrides=None):
     }
     for index, block in enumerate(blocks):
         bid = block.block_id
-        if mapping[bid] or not candidates[bid]:
+        if mapping[bid]:
             continue
         parent = block.payload.get("word_source", {}).get("parent_table_block_id")
-        if block.type == BlockType.IMAGE and parent in anchors:
+        in_table = block.type == BlockType.IMAGE and parent in anchors
+        if in_table:
             lower, upper = anchors[parent][0], anchors[parent][-1]
             bounds = [parent, parent]
         else:
@@ -246,8 +263,16 @@ def locate_word_blocks(blocks, texts, *, image_matches=None, overrides=None):
             lower = anchors[before.block_id][-1] if before else 0
             upper = anchors[after.block_id][0] if after else len(texts) - 1
             bounds = [before.block_id if before else None, after.block_id if after else None]
-        selected = [p for p in candidates[bid] if lower <= p <= upper]
         details[bid].update(anchor_block_ids=bounds, page_interval=[lower, upper])
+        if not candidates[bid]:
+            # Nothing a page prints or draws names this block (a text box the render clips, a table
+            # with no text, a picture drawn as vectors): the file's order still leaves it one page.
+            # A picture in a table goes by its table and its row: see place_pictures_in_tables.
+            if lower == upper and not in_table:
+                mapping[bid] = [lower]
+                details[bid].update(pages=[lower], method="between_neighbours")
+            continue
+        selected = [p for p in candidates[bid] if lower <= p <= upper]
         if len(selected) == 1:
             mapping[bid] = selected
             details[bid].update(

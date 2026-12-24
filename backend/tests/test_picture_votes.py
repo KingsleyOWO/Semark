@@ -555,8 +555,90 @@ def test_lettering_of_which_no_line_is_read_alike_is_unread():
     assert (verdict["status"], verdict["evidence"]) == ("unread", None)
 
 
-def test_no_lettering_at_all_is_nothing_to_judge():
-    assert judged([], "店面照片，沒有文字。", [])["status"] == "nothing"
+# A picture delivering no lettering had "nothing to judge", and its whole page went to a model audit
+# for it (2026-12-24: a 58 x 52 emblem in a table cell, of which PaddleOCR made 「ミ」). Whether a
+# picture has lettering is something its readers can say.
+
+def test_a_picture_delivering_no_lettering_is_confirmed_when_the_second_reading_found_none_either():
+    verdict = judged([], "A round emblem with three slanted strokes.", ["ミ"], found_none=True)
+
+    assert (verdict["status"], verdict["evidence"]) == ("confirmed", "no_lettering")
+
+
+def test_ocr_reading_nothing_confirms_a_picture_delivering_no_lettering():
+    verdict = judged([], "", [])
+
+    assert (verdict["status"], verdict["evidence"]) == ("confirmed", "no_lettering")
+
+
+def test_a_picture_delivering_no_lettering_that_no_other_reader_looked_at_is_not_confirmed():
+    verdict = judged([], "", None)
+
+    assert (verdict["status"], verdict["evidence"]) == ("unread", None)
+
+
+def test_lettering_ocr_reads_on_a_picture_delivering_none_is_reported():
+    verdict = judged([], "A storefront photo.", ["晴空茶坊", "川"], found_none=True)
+
+    assert verdict["status"] == "missed" and verdict["missed"] == ["晴空茶坊"]
+
+
+def test_lettering_the_second_reading_reads_on_a_picture_delivering_none_is_reported():
+    verdict = judged([], "晴空茶坊\n週年慶全館八折", [])
+
+    assert verdict["status"] == "missed" and verdict["missed"] == ["晴空茶坊", "週年慶全館八折"]
+
+
+def test_lettering_another_reader_saw_and_could_not_read_is_reported_too():
+    assert judged([], "[?]", [])["missed"] == ["[?]"]
+
+
+def test_the_drafting_models_own_second_reading_finding_none_confirms_nothing():
+    assert judged([], "A round emblem.", None, found_none=True, independent=False)["status"] == "unread"
+    assert judged([], "A round emblem.", [], found_none=True, independent=False)["status"] == "confirmed"
+
+
+def test_what_a_second_reading_that_found_no_lettering_wrote_is_no_reading_of_a_line():
+    # Its text then describes the picture; without the flag this line would stand disputed.
+    assert judged(["週年慶全館八折"], "週年慶全館七折", [])["status"] == "disputed"
+    assert judged(["週年慶全館八折"], "週年慶全館七折", [], found_none=True)["status"] == "unread"
+
+
+# A picture Word keeps as a drawing is printed by its page as text. One chart's 92 delivered lines
+# stood word for word in the page's text layer (2026-12-24), and no reader had been given the chart:
+# the file holds it as a metafile no picture library opens.
+
+def test_a_line_the_page_prints_as_text_is_backed_by_the_print():
+    verdict = judged(["入會年度", "續訂人數"], "", None, printed=["入會年度", "續訂人數", "單位：人"])
+
+    assert verdict["backed"] == ["入會年度", "續訂人數"]
+    assert (verdict["status"], verdict["evidence"]) == ("confirmed", "lettering_printed")
+
+
+def test_lettering_backed_partly_by_the_print_and_partly_by_a_reader_is_a_match():
+    verdict = judged(["入會年度", "晴空茶坊"], "", ["晴空茶坊"], printed=["入會年度"])
+
+    assert (verdict["status"], verdict["evidence"]) == ("confirmed", "lettering_match")
+
+
+def test_a_line_only_the_draft_has_beside_printed_ones_leaves_the_lettering_partly_checked():
+    verdict = judged(["入會年度", "本圖僅供參考"], "", None, printed=["入會年度"])
+
+    assert (verdict["status"], verdict["evidence"]) == ("confirmed", "lettering_partial")
+
+
+def test_a_line_the_page_prints_otherwise_is_disputed_with_the_printed_wording():
+    verdict = judged(["入會年分人數統計"], "", None, printed=["入會年份人數統計"])
+
+    assert verdict["status"] == "disputed"
+    assert verdict["disputed"] == [{"delivered_line": "入會年分人數統計", "second_reading": "", "ocr": "",
+                                    "printed": "入會年份人數統計"}]
+
+
+def test_a_picture_the_page_does_not_print_is_judged_as_before():
+    verdict = judged(["週年慶全館八折", "雲朵水餉買二送一"], "週年慶全館八折", ["雲朵水餃買三送一"])
+
+    assert verdict["disputed"] == [{"delivered_line": "雲朵水餉買二送一", "second_reading": "", "ocr": "雲朵水餃買三送一"}]
 
 
 def test_a_short_line_counts_only_as_a_line_of_its_own():

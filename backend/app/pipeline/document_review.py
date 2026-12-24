@@ -39,10 +39,13 @@ OCR_VOTE_POLICY = (
     "the author's typos and variant spellings: never 'correct' it, and do not fail a block for a spelling OCR "
     "confirms. verdict=delivery settles that line as delivered, even where your own reading of it differs. "
     "OCR is evidence, not certification: still check every other part of the picture against the pixels.")
-REVIEW_VERSION = "document-review-20261223.3-three-readers"
+REVIEW_VERSION = "document-review-20261224.1-each-block-judged-alone"
 # A page the review certified with no model: its Word text by the text layer, its pictures line by line.
 CROSS_READ_MATCH = "native_text_and_picture_lettering_match"
 CROSS_READ_HELD = "picture_lettering_unconfirmed"
+TEXT_MATCH = "native_word_text_layer_match"
+# The text layer could not prove a block of the page, or the page holds something no block accounts for.
+TEXT_UNPROVEN = "native_text_unproven"
 READ_AHEAD = "readings_ahead.json"  # beside review_state.json: what was read while the drafts were written
 SCHEDULER_VERSION = "tool-scheduler-20260930.1-complete-tool-budget"
 
@@ -497,8 +500,9 @@ class DocumentReview(AgenticRepair):
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             self._parallel = 1
+        # PaddleOCR reading nothing off a picture ([]) is not PaddleOCR not reading it (None).
         return {bid: {"reading": cache.get(keys[bid]) or {},
-                      "ocr": await self._ocr_lines(path, inventory) or [] if ocr.ocr_python() else []}
+                      "ocr": await self._ocr_lines(path, inventory) if ocr.ocr_python() else None}
                 for bid, path in pictures.items()}
 
     async def _cross_read(self, ir, inventory, run_path, rebuild, progress=None):
@@ -521,16 +525,28 @@ class DocumentReview(AgenticRepair):
         if result.get("changed"):
             await rebuild(ir)
 
-    def _lettering_verdicts(self, pictures):
-        """Each of these pictures' delivered lettering against its two other readers; none for one never read."""
+    def _lettering_verdicts(self, pictures, printed=None):
+        """Each of these pictures' delivered lettering against its other readers.
+
+        ``printed`` gives, for a picture its page draws as text, the lines that page prints. Without
+        it only pictures a second reading or OCR was given are judged; with it (even empty) every
+        picture is, and one nobody else read stands unread.
+        """
         from app.pipeline.picture_votes import judge_lettering
 
         readers = getattr(self, "_readers", None) or {}
         independent = self.config.review_vlm.model != self.config.vlm.model
-        return {b.block_id: judge_lettering(self._lettering.get(b.block_id) or [],
-                                            str(readers[b.block_id]["reading"].get("text") or ""),
-                                            readers[b.block_id]["ocr"], independent=independent)
-                for b in pictures if b.block_id in readers}
+        verdicts = {}
+        for block in pictures:
+            read = readers.get(block.block_id)
+            if read is None and printed is None:
+                continue
+            reading = (read or {}).get("reading") or {}
+            verdicts[block.block_id] = judge_lettering(
+                self._lettering.get(block.block_id) or [], str(reading.get("text") or ""), (read or {}).get("ocr"),
+                independent=independent, printed=(printed or {}).get(block.block_id),
+                found_none=reading.get("kind") == "visual_summary")
+        return verdicts
 
     @staticmethod
     def _lettering_hold(verdict):
@@ -538,8 +554,14 @@ class DocumentReview(AgenticRepair):
         if verdict["status"] == "disputed":
             return "reading_disagreement", "Another reader reads delivered lettering otherwise: " + "; ".join(
                 f"{d['delivered_line']} -> " + " / ".join(
-                    read.replace("\n", " ") for read in (d["second_reading"], d["ocr"]) if read)
+                    read.replace("\n", " ") for read in (d["second_reading"], d["ocr"], d.get("printed")) if read)
                 for d in verdict["disputed"])
+        if verdict["status"] == "missed":
+            return "reading_disagreement", ("Another reader reads lettering the delivery does not have: "
+                                            + "; ".join(verdict["missed"]))
+        if verdict["status"] == "unread" and "missed" in verdict:
+            return "unread_lettering", ("Delivered lettering was not read a second time: the picture delivers "
+                                        "none, and no other reader looked at it.")
         if verdict["status"] == "unread":
             return "unread_lettering", ("Delivered lettering was not read a second time: "
                                         "no other reader read a line of it alike.")
@@ -564,68 +586,115 @@ class DocumentReview(AgenticRepair):
             record["image_issues"] = [i for i in record["image_issues"] if i["block_id"] != finding.block_id] + [
                 {"block_id": finding.block_id, "failure_kind": held[0], "detail": held[1][:500]}]
 
-    def _cross_read_review(self, page, ir, inventory, run_path, record, bundle):
-        """Certify a Word page holding pictures with no model call, or hand it back (None) to the page audit.
+    def _place_drawn_pictures(self, ir, inventory, run_path):
+        """Give a picture no page render matched the page that prints its delivered lettering as text.
 
-        Its text and tables are proven by the text layer, as on a page without pictures. Each
-        picture is judged on its own lettering, line by line, against the two other readers. A
-        picture with no lettering has nothing to compare, and a page whose text the text layer
-        cannot prove has something a program cannot explain: both go to the model as before.
+        Word keeps some pictures as drawings (a metafile, an SVG beside a PNG). The page then paints
+        strokes or fragments no pixel comparison matches, and prints the picture's words in its
+        text layer. Of the pages the file's order leaves for such a picture, the one printing its
+        lettering holds it: 4 pictures of a 61-page report had no page for this, and their three
+        pages went to a model audit (2026-12-24).
+        """
+        evidence = self._native_text_evidence(inventory)
+        lettering = {row.get("block_id"): row.get("all_text") or []
+                     for row in read_jsonl(run_path / "outputs/assets_index.jsonl")}
+        placed = {}
+        for block in content_blocks(ir):
+            bid = block.block_id
+            interval = (inventory.mapping_details.get(bid) or {}).get("page_interval")
+            if block.type != BlockType.IMAGE or inventory.mapping.get(bid) or not interval or not lettering.get(bid):
+                continue
+            page = evidence.page_printing(lettering[bid], [p for p in range(interval[0], interval[1] + 1)
+                                                           if p in inventory.pages])
+            if page is not None:
+                placed[bid] = page
+        for bid, page in placed.items():
+            inventory.mapping[bid] = [page]
+            inventory.mapping_details[bid] = {**inventory.mapping_details[bid], "pages": [page],
+                                              "method": "printed_lettering"}
+        recorded = read_json(inventory.directory / "word-page-mapping.json", None)
+        if placed and recorded:
+            atomic_write_json(inventory.directory / "word-page-mapping.json",
+                              {**recorded, "blocks": inventory.mapping_details}, ensure_ascii=False, indent=2)
+
+    def _cross_read_review(self, page, ir, inventory, run_path, record, bundle):
+        """Judge a page of a Word document three readers read, with no model call; None hands it to the page audit.
+
+        Each paragraph and table is proven by the text layer for itself. Each picture is judged on
+        its own lettering against its other readers: a second reading, OCR, and for a picture the
+        page draws as text, the page's print. What the page holds beside its blocks (a printed line
+        or a painted picture nobody parsed) is the page's finding and fails none of them. Until
+        2026-12-24 one such finding sent the whole page to a model audit: 7 of 61 pages went, 5
+        failed there, and 18 paragraphs and tables the print proves word for word were held back
+        with them. Only a page's order is still left to that audit: where the print and the file
+        disagree on it, comparing strings cannot say which is read. A declared gap goes there too.
         """
         from app.pipeline.native_page_check import document_source_text
 
         readers = getattr(self, "_readers", None)
         blocks = inventory.blocks(page, ir)
-        pictures = [b for b in blocks if b.type == BlockType.IMAGE]
-        if (readers is None or not pictures or any(b.block_id not in readers for b in pictures)
-                or any("word_source" not in b.payload or b.payload.get("agentic_gap") for b in blocks)):
+        if readers is None or any("word_source" not in b.payload or b.payload.get("agentic_gap") for b in blocks):
             return None
         try:
             scope = self.build_page_review_input(page, ir, inventory, run_path)
         except ValueError:
             return None
-        verdicts = self._lettering_verdicts(pictures)
-        if any(verdict["status"] == "nothing" for verdict in verdicts.values()):
-            return None
+        pictures = [b for b in blocks if b.type == BlockType.IMAGE]
         text_blocks = [b for b in blocks if b not in pictures]
         evidence = self._native_text_evidence(inventory)
         nearby = [b for neighbor in (page - 1, page + 1) if neighbor in inventory.pages
                   for b in inventory.blocks(neighbor, ir) if b not in blocks and b.type != BlockType.IMAGE]
         payload = scope["payload"]
-        reason = evidence.check(page, text_blocks, inventory.mapping, documents=payload["delivered_documents"],
-                                chunks=payload["delivered_chunks"], chunks_required=payload["chunks_required"],
-                                nearby=nearby, document_text=document_source_text(content_blocks(ir)),
-                                expected_pictures=len(pictures),
-                                picture_text="\n".join(line for b in pictures
-                                                       for line in self._lettering.get(b.block_id) or []))
-        self.state.setdefault("native_text_checks", {})[str(page)] = (reason or "pass")[:300]
-        if reason:
+        lettering = {b.block_id: self._lettering.get(b.block_id) or [] for b in pictures}
+        # A picture with an original of its own is painted on the page; any other may be drawn there in
+        # parts, and a count of what the page paints then says nothing about a picture left out.
+        painted = getattr(inventory, "word_images", {})
+        proof = evidence.examine(page, text_blocks, inventory.mapping, documents=payload["delivered_documents"],
+                                 chunks=payload["delivered_chunks"], chunks_required=payload["chunks_required"],
+                                 nearby=nearby, document_text=document_source_text(content_blocks(ir)),
+                                 expected_pictures=len(pictures) if all(b.block_id in painted for b in pictures) else None,
+                                 picture_text="\n".join(line for lines in lettering.values() for line in lines))
+        self.state.setdefault("native_text_checks", {})[str(page)] = ("; ".join(
+            [*proof.order, *(f"{bid}: {why}" for bid, why in proof.faults.items()), *proof.loose]) or "pass")[:300]
+        if proof.order:
             return None
+        verdicts = self._lettering_verdicts(pictures, {
+            bid: evidence.lines[page] for bid, lines in lettering.items()
+            if bid not in painted and evidence.prints(page, lines)})
         matched = "Native Word text matches the Word-rendered page text layer and its delivered documents and chunks."
         findings, issues, image_issues = [], [], []
         for block in blocks:
             verdict = verdicts.get(block.block_id)
             held = verdict and self._lettering_hold(verdict)
-            if not held:
+            if why := proof.faults.get(block.block_id):
+                findings.append(BlockReview(block_id=block.block_id, status="needs_review", context_complete=False,
+                                            observation=("The page's text layer does not prove this block: " + why)[:700]))
+                issues.append(f"{block.block_id}: {why}"[:300])
+            elif held:
+                kind, issue = held
+                findings.append(BlockReview(block_id=block.block_id, status="needs_review", context_complete=False,
+                                            observation=issue[:700]))
+                issues.append(block.block_id + ": " + issue[:300])
+                image_issues.append({"block_id": block.block_id, "failure_kind": kind, "detail": issue[:500]})
+            else:
                 findings.append(BlockReview(block_id=block.block_id, status="verified", context_complete=True,
                                             observation=matched if verdict is None else ""))
-                continue
-            kind, issue = held
-            findings.append(BlockReview(block_id=block.block_id, status="needs_review", context_complete=False,
-                                        observation=issue[:700]))
-            issues.append(block.block_id + ": " + issue[:300])
-            image_issues.append({"block_id": block.block_id, "failure_kind": kind, "detail": issue[:500]})
+        issues += proof.loose
         review = PageReview(blocks=findings, source_complete=not issues, reading_order_correct=True, issues=issues[:30],
-                            observation="Text matched by string comparison; each picture's lettering judged line by "
-                                        "line against a second reading and OCR; no page audit.")
+                            observation="Each paragraph and table compared with the page's text layer by itself; each "
+                                        "picture's lettering judged line by line against its other readers; no page audit.")
         record.clear()
         record.update(page_idx=page, fingerprint=scope["fingerprint"], scoped_fingerprint=scope["scoped_fingerprint"],
                       images=scope["evidence"] + [self._native_text_proof(page, text_blocks, inventory, run_path, evidence)],
                       delivery_sha256=bundle, reviewed_delivery_sha256=bundle,
-                      block_ids=[b.block_id for b in blocks], declared_gap_ids=[], review=review.model_dump(),
-                      image_issues=image_issues, picture_lettering=verdicts,
-                      picture_readings={b.block_id: readers[b.block_id]["reading"] for b in pictures})
-        self._record(record, "needs_review" if issues else "verified", CROSS_READ_HELD if issues else CROSS_READ_MATCH)
+                      block_ids=[b.block_id for b in blocks], declared_gap_ids=[], review=review.model_dump())
+        if pictures:
+            record.update(image_issues=image_issues, picture_lettering=verdicts,
+                          picture_readings={b.block_id: readers[b.block_id]["reading"] for b in pictures
+                                            if b.block_id in readers})
+        self._record(record, "needs_review" if issues else "verified",
+                     TEXT_UNPROVEN if proof.faults or proof.loose else CROSS_READ_HELD if issues
+                     else CROSS_READ_MATCH if pictures else TEXT_MATCH)
         return record
 
     async def _audit_page_contract(self, payload, images, depth=0):
@@ -1047,7 +1116,7 @@ class DocumentReview(AgenticRepair):
         record.update(page_idx=page, fingerprint=scope["fingerprint"], scoped_fingerprint=scope["scoped_fingerprint"],
                       images=images, delivery_sha256=bundle, reviewed_delivery_sha256=bundle,
                       block_ids=[b.block_id for b in blocks], declared_gap_ids=[], review=review.model_dump())
-        self._record(record, "verified", "native_word_text_layer_match")
+        self._record(record, "verified", TEXT_MATCH)
         return record
 
     async def _inspect_page(self, page, ir, inventory, run_path):
@@ -1495,6 +1564,7 @@ class DocumentReview(AgenticRepair):
 
         if across:
             await self._cross_read(working, inventory, run_path, rebuild, progress)
+            self._place_drawn_pictures(working, inventory, run_path)
         # Repairs wait until every source page has had its first audit, so no page changes under another's.
         repairs_follow = self.limits.recovery_enabled or not rebuild or self.limits.mode == "off" or across
         if repairs_follow:

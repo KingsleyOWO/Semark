@@ -178,8 +178,8 @@ def test_embedded_vector_keeps_its_actual_file_extension(tmp_path):
     from app.adapters.word import _export_image
 
     part = SimpleNamespace(partname="/word/media/vector.emf", blob=b"EMF source bytes")
-    document = SimpleNamespace(part=SimpleNamespace(related_parts={"rId7": part}))
-    image = _export_image(document, "rId7", tmp_path, {}, 0)
+    body = SimpleNamespace(partname="/word/document.xml", related_parts={"rId7": part})
+    image = _export_image(body, "rId7", tmp_path, {}, 0)
     assert image.relative_path.endswith(".emf")
     assert (tmp_path / image.relative_path).read_bytes() == part.blob
 

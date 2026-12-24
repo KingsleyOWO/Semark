@@ -60,17 +60,60 @@ async def test_native_word_pages_are_verified_without_a_model_call(tmp_path, mon
 
 
 @pytest.mark.asyncio
-async def test_page_the_text_layer_cannot_prove_still_gets_the_model_audit(tmp_path, monkeypatch):
+async def test_a_line_nobody_parsed_holds_its_page_without_a_model_call_and_keeps_the_text_it_proves(tmp_path, monkeypatch):
     ir, word = _word_fixture(tmp_path, monkeypatch, [["結案報告書", "合約編號：示範001"], ["二、執行成果"]],
                              ["結案報告書", "二、執行成果"])
     model = AuditModel()
 
     _, report = await DocumentReview(config(), model, model).run(ir, tmp_path, source_path=word)
 
+    assert model.calls == []
+    pages = {p["page_idx"]: p for p in report["pages"]}
+    assert (pages[0]["status"], pages[0]["reason"]) == ("needs_review", "native_text_unproven")
+    assert pages[0]["review"]["issues"] == ["printed line not in the parse: 合約編號示範001"]
+    assert pages[1]["reason"] == "native_word_text_layer_match"
+    assert all(b["rag_eligible"] for b in report["blocks"])
+
+
+@pytest.mark.asyncio
+async def test_without_three_readers_a_page_the_text_layer_cannot_prove_still_gets_the_model_audit(tmp_path, monkeypatch):
+    ir, word = _word_fixture(tmp_path, monkeypatch, [["結案報告書", "合約編號：示範001"], ["二、執行成果"]],
+                             ["結案報告書", "二、執行成果"])
+    model = AuditModel()
+
+    _, report = await DocumentReview(config(cross_reading=False), model, model).run(ir, tmp_path, source_path=word)
+
     assert [call[1]["page_idx"] for call in model.calls] == [0]
     pages = {p["page_idx"]: p for p in report["pages"]}
     assert pages[1]["reason"] == "native_word_text_layer_match"
-    assert pages[0]["reason"] != "native_word_text_layer_match"
+    assert pages[0]["reason"] == "source_and_delivery_checked"
+
+
+@pytest.mark.asyncio
+async def test_a_page_holding_only_the_end_of_the_paragraph_before_it_is_verified_without_a_model_call(tmp_path, monkeypatch):
+    # One page of a 61-page report printed nothing but the last words of the table row above it.
+    long = "本方案提供年繳與月繳兩種選擇，年繳方案享有專屬折扣並可隨時調整配送週期與品項內容（續約率八成）"
+    ir, word = _word_fixture(tmp_path, monkeypatch, [["方案說明", long[:-7]], [long[-7:]], ["下一章"]],
+                             ["方案說明", long, "下一章"])
+    model = AuditModel()
+
+    _, report = await DocumentReview(config(), model, model).run(ir, tmp_path, source_path=word)
+
+    assert model.calls == []
+    assert [(p["status"], p["reason"]) for p in report["pages"]] == [("verified", "native_word_text_layer_match")] * 3
+    assert report["pages"][1]["block_ids"] == [] and report["summary"]["verified_blocks"] == 3
+
+
+@pytest.mark.asyncio
+async def test_a_page_with_no_block_printing_a_line_nobody_parsed_is_held_without_a_model_call(tmp_path, monkeypatch):
+    ir, word = _word_fixture(tmp_path, monkeypatch, [["方案說明"], ["孤立的一行文字"], ["下一章"]], ["方案說明", "下一章"])
+    model = AuditModel()
+
+    _, report = await DocumentReview(config(), model, model).run(ir, tmp_path, source_path=word)
+
+    assert model.calls == []
+    assert (report["pages"][1]["status"], report["pages"][1]["reason"]) == ("needs_review", "native_text_unproven")
+    assert report["pages"][1]["review"]["issues"] == ["printed line not in the parse: 孤立的一行文字"]
 
 
 @pytest.mark.asyncio
@@ -116,7 +159,8 @@ async def test_text_on_a_picture_page_is_certified_when_the_picture_review_fails
             raise ValueError("1 validation error for PageReview")
 
     model = FailingModel()
-    output, report = await DocumentReview(config(), model, model).run(ir, tmp_path, source_path=word)
+    # Without three readers: with them the page is judged by a program and no model is asked at all.
+    output, report = await DocumentReview(config(cross_reading=False), model, model).run(ir, tmp_path, source_path=word)
 
     page = report["pages"][0]
     assert page["status"] == "needs_review"

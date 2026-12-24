@@ -198,26 +198,52 @@ class SourceInventory:
         self.fallback()
 
     def place_pictures_in_tables(self, blocks):
-        """A Word picture no rendered page matched sits on its table's page when the table has one.
+        """A Word picture no rendered page matched sits on its table's page, or with the pictures of its row.
 
         Rerun 2026-10-15: two pictures in the cells of a one-page table matched no page
         render, so no review saw them and the only tool offered for them, resolve_source,
-        refuses pictures. A cell cannot leave its table; a table spanning pages (a repeated
-        header row) or a picture outside any table is left unmapped. The picture's own
-        exported pixels, when there are any, become its repair source.
+        refuses pictures. A cell cannot leave its table. In a table over several pages (2026-12-24:
+        a logo too plain to match by pixels, beside two matched ones) a row is on one page, so the
+        picture is where every located picture of its row is. A row with none, a row found on two
+        pages and a picture outside any table are left unmapped. The picture's own exported
+        pixels, when there are any, become its repair source.
         """
-        for block in blocks:
+        def row(block):
+            source = block.payload.get("word_source") or {}
+            path = source.get("cell_path") or []
+            return path and (source.get("parent_table_block_id"), json.dumps(
+                [*path[:-1], {k: v for k, v in path[-1].items() if k != "column"}], sort_keys=True))
+
+        pictures = [b for b in blocks if b.type == BlockType.IMAGE]
+        located = {b.block_id: self.mapping[b.block_id] for b in pictures if self.mapping.get(b.block_id)}
+        # A table of nothing but pictures (four screenshots laid out two by two) prints no word a
+        # page could be found by: it is where its pictures are.
+        for table in blocks:
+            inside = sorted({page for b in pictures if b.block_id in located and table.block_id == (
+                b.payload.get("word_source") or {}).get("parent_table_block_id") for page in located[b.block_id]})
+            if (table.type == BlockType.TABLE and not self.mapping.get(table.block_id) and inside
+                    and inside == list(range(inside[0], inside[-1] + 1))
+                    and not normalized_text(plain_text(table.payload.get("table_body", "")))):
+                self.mapping[table.block_id] = inside
+                self.mapping_details[table.block_id] = {**self.mapping_details.get(table.block_id, {}),
+                                                        "pages": inside, "method": "cell_pictures"}
+        for block in pictures:
             source = block.payload.get("word_source") or {}
             parent = source.get("parent_table_block_id")
-            if block.type != BlockType.IMAGE or self.mapping.get(block.block_id) or not parent:
+            if self.mapping.get(block.block_id) or not parent:
                 continue
-            pages = self.mapping.get(parent) or []
+            pages, method, anchors = self.mapping.get(parent) or [], "parent_table_page", [parent]
+            if len(pages) > 1 and row(block):
+                beside = [b.block_id for b in pictures if b.block_id in located and row(b) == row(block)]
+                found = {tuple(located[bid]) for bid in beside}
+                pages = list(found.pop()) if len(found) == 1 else []
+                pages, method, anchors = pages if set(pages) <= set(self.mapping[parent]) else [], "table_row_pictures", beside
             if len(pages) != 1:
                 continue
             self.mapping[block.block_id] = list(pages)
             self.mapping_details[block.block_id] = {**self.mapping_details.get(block.block_id, {}),
-                                                    "pages": list(pages), "method": "parent_table_page",
-                                                    "anchor_block_ids": [parent]}
+                                                    "pages": list(pages), "method": method,
+                                                    "anchor_block_ids": anchors}
             exported = self.directory / ("word-image-" + str(source.get("image_sha256")) + ".png")
             if block.block_id not in self.word_images and source.get("image_sha256") and exported.is_file():
                 self.word_images[block.block_id] = exported

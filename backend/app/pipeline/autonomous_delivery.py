@@ -25,6 +25,8 @@ from app.pipeline.review_policy import (
 IMAGE_LABELS = {
     "zh-TW": {"lettering_match": "〔圖片內容：自動辨識；文字與第二次讀圖或文字辨識相符〕",
               "lettering_partial": "〔圖片內容：自動辨識；部分文字與第二次讀圖或文字辨識相符，其餘未核對〕",
+              "lettering_printed": "〔圖片內容：自動辨識；文字與原檔頁面印出的文字相符〕",
+              "no_lettering": "〔圖片內容：自動辨識；第二次讀圖或文字辨識也沒有讀到文字〕",
               "second_reading": "〔圖片內容：自動辨識；文字與第二次讀圖相符〕",
               "page_review": "〔圖片內容：自動辨識；對照原頁複查未發現錯誤〕",
               "unverified": "〔圖片內容：自動辨識，未核對〕",
@@ -32,6 +34,8 @@ IMAGE_LABELS = {
     "en": {"lettering_match": "[Image content: automatic reading; lettering matches a second reading or OCR]",
            "lettering_partial": ("[Image content: automatic reading; part of the lettering matches a second reading "
                                  "or OCR, the rest is unchecked]"),
+           "lettering_printed": "[Image content: automatic reading; lettering matches the text its source page prints]",
+           "no_lettering": "[Image content: automatic reading; a second reading or OCR read no lettering either]",
            "second_reading": "[Image content: automatic reading; lettering matches a second reading]",
            "page_review": "[Image content: automatic reading; no error found against the source page]",
            "unverified": "[Image content: automatic reading, not verified]",
@@ -40,7 +44,7 @@ IMAGE_LABELS = {
 _CONNECTED_TYPES = {"flowchart", "org_chart", "diagram"}
 # Pages whose Word text the text layer proved with no model: alone, or beside pictures judged on their lettering.
 _TEXT_LAYER_REASONS = {"native_word_text_layer_match", "native_text_and_picture_lettering_match",
-                       "picture_lettering_unconfirmed"}
+                       "picture_lettering_unconfirmed", "native_text_unproven"}
 # Gaps (unreadable regions), invalid evidence and missing context still exclude.
 _UNVERIFIED_PICTURE_REASONS = {"content_or_context_unverified", "source_not_mapped"}
 # A recovered picture's own words about it (image_recovery, image_refinement, a delivery patch's

@@ -222,9 +222,35 @@ async def test_each_picture_is_judged_line_by_line_in_the_review_record(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_a_page_whose_text_the_text_layer_cannot_prove_gets_the_model_audit(tmp_path, monkeypatch):
+async def test_a_printed_line_nobody_parsed_holds_its_page_and_none_of_the_blocks_on_it(tmp_path, monkeypatch):
+    # Until 2026-12-24 such a page went to a model audit: 7 of 61 pages did, and the audit failed 5 of them.
     run = await Run(tmp_path, monkeypatch, POSTER, "\n".join(POSTER), POSTER,
                     printed=[*TEXTS, "活動期間：三月一日至三月七日"]).review()
+
+    assert [call[0] for call in run.model.calls] == ["transcribe_picture"]
+    assert (run.page["status"], run.page["reason"]) == ("needs_review", "native_text_unproven")
+    assert run.page["review"]["issues"] == ["printed line not in the parse: 活動期間三月一日至三月七日"]
+    assert all(run.blocks[bid]["rag_eligible"] for bid in ("b0", "b1", "pic"))
+    assert run.page["picture_lettering"]["pic"]["evidence"] == "lettering_match" and run.confirmed()
+
+
+@pytest.mark.asyncio
+async def test_a_paragraph_the_page_does_not_print_is_held_alone(tmp_path, monkeypatch):
+    run = await Run(tmp_path, monkeypatch, POSTER, "\n".join(POSTER), POSTER,
+                    printed=[TEXTS[0], "本季於三家門市舉辦"]).review()
+
+    assert run.model.asked("audit_page") == []
+    assert (run.page["status"], run.page["reason"]) == ("needs_review", "native_text_unproven")
+    assert [b for b in ("b0", "b1", "pic") if run.blocks[b]["rag_eligible"]] == ["b0", "pic"]
+    finding = next(f for f in run.page["review"]["blocks"] if f["block_id"] == "b1")
+    assert finding["status"] == "needs_review" and "not printed on its source page(s): 本季於三家門市" in finding["observation"]
+    assert run.page["review"]["issues"] == ["b1: not printed on its source page(s): 本季於三家門市舉辦週年慶活動"]
+
+
+@pytest.mark.asyncio
+async def test_paragraphs_the_page_prints_in_another_order_are_left_to_a_page_audit(tmp_path, monkeypatch):
+    # Which order is read is the one thing a comparison of strings cannot say.
+    run = await Run(tmp_path, monkeypatch, POSTER, "\n".join(POSTER), POSTER, printed=list(reversed(TEXTS))).review()
 
     assert [call[0] for call in run.model.calls] == ["transcribe_picture", "audit_page"]
     assert (run.page["status"], run.page["reason"]) == ("verified", "source_and_delivery_checked")
@@ -234,7 +260,7 @@ async def test_a_page_whose_text_the_text_layer_cannot_prove_gets_the_model_audi
 @pytest.mark.asyncio
 async def test_a_page_audit_does_not_overrule_a_line_another_reader_disputes(tmp_path, monkeypatch):
     run = await Run(tmp_path, monkeypatch, [*POSTER, "雲朵水餉買二送一"], "\n".join(POSTER), [*POSTER, "雲朵水餃買三送一"],
-                    printed=[*TEXTS, "活動期間：三月一日至三月七日"]).review()
+                    printed=list(reversed(TEXTS))).review()
 
     assert len(run.model.asked("audit_page")) == 1
     assert not run.confirmed()
@@ -243,11 +269,41 @@ async def test_a_page_audit_does_not_overrule_a_line_another_reader_disputes(tmp
 
 
 @pytest.mark.asyncio
-async def test_a_picture_with_no_lettering_gets_the_model_audit(tmp_path, monkeypatch):
-    run = await Run(tmp_path, monkeypatch, [], "", []).review()
+async def test_a_picture_with_no_lettering_is_settled_by_its_readers_without_a_page_audit(tmp_path, monkeypatch):
+    # A 58 x 52 emblem in a table cell sent its page to a model audit (2026-12-24): there was "nothing to compare".
+    run = Run(tmp_path, monkeypatch, [], "", ["ミ"])
+    run.model.readings["poster.png"] = {"text": "A round emblem with three slanted strokes.", "kind": "visual_summary"}
 
-    assert [call[0] for call in run.model.calls] == ["transcribe_picture", "audit_page"]
+    await run.review()
+
+    assert [call[0] for call in run.model.calls] == ["transcribe_picture"]
+    assert (run.page["status"], run.page["reason"]) == ("verified", "native_text_and_picture_lettering_match")
+    assert run.page["picture_lettering"]["pic"]["evidence"] == "no_lettering"
     assert run.confirmed()
+
+
+@pytest.mark.asyncio
+async def test_lettering_another_reader_reads_on_a_picture_delivering_none_holds_that_picture(tmp_path, monkeypatch):
+    run = await Run(tmp_path, monkeypatch, [], "晴空茶坊 桂花烏龍", []).review()
+
+    assert run.model.asked("audit_page") == [] and not run.confirmed()
+    assert [(i["block_id"], i["failure_kind"]) for i in run.page["image_issues"]] == [("pic", "reading_disagreement")]
+    assert "晴空茶坊 桂花烏龍" in run.page["image_issues"][0]["detail"]
+    assert run.blocks["b0"]["rag_eligible"] and run.blocks["b1"]["rag_eligible"]
+
+
+@pytest.mark.asyncio
+async def test_a_picture_with_no_lettering_that_no_other_reader_looked_at_is_not_confirmed(tmp_path, monkeypatch):
+    from app.adapters import ocr as ocr_adapter
+
+    cut = ModelOutputError("output_truncated: response exceeded the configured token limit", 8192, "length", "{")
+    run = Run(tmp_path, monkeypatch, [], cut, [])
+    monkeypatch.setattr(ocr_adapter, "ocr_python", lambda: None)
+
+    await run.review()
+
+    assert run.model.asked("audit_page") == [] and not run.confirmed()
+    assert [i["failure_kind"] for i in run.page["image_issues"]] == ["unread_lettering"]
 
 
 @pytest.mark.asyncio
@@ -355,7 +411,7 @@ async def test_a_picture_the_page_audit_was_asked_about_is_not_repaired_either(t
     monkeypatch.setattr(DocumentReview, "_repair", repair)
 
     run = await Run(tmp_path, monkeypatch, [*POSTER, "雲朵水餉買二送一"], "\n".join(POSTER), [*POSTER, "雲朵水餃買三送一"],
-                    printed=[*TEXTS, "活動期間：三月一日至三月七日"], recovery_enabled=False).review()
+                    printed=list(reversed(TEXTS)), recovery_enabled=False).review()
 
     assert [call[0] for call in run.model.calls] == ["transcribe_picture", "audit_page"]
     assert run.page["status"] == "needs_review"
@@ -420,7 +476,7 @@ def _not_from_word(run):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("spoil", [_no_original, _declared_gap, _not_from_word])
+@pytest.mark.parametrize("spoil", [_declared_gap, _not_from_word])
 async def test_a_page_holding_a_picture_the_program_cannot_vouch_for_gets_the_model_audit(tmp_path, monkeypatch, spoil):
     run = Run(tmp_path, monkeypatch, POSTER, "\n".join(POSTER), POSTER)
     spoil(run)
@@ -428,6 +484,98 @@ async def test_a_page_holding_a_picture_the_program_cannot_vouch_for_gets_the_mo
     await run.review()
 
     assert len(run.model.asked("audit_page")) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_picture_no_other_reader_was_given_is_held_and_its_page_is_not_audited_for_it(tmp_path, monkeypatch):
+    # The file kept one chart as a metafile no picture library opens: nobody but the draft read it.
+    run = Run(tmp_path, monkeypatch, POSTER, "\n".join(POSTER), POSTER)
+    _no_original(run)
+
+    await run.review()
+
+    assert run.model.asked("audit_page") == []
+    assert [(i["block_id"], i["failure_kind"]) for i in run.page["image_issues"]] == [("lost", "unread_lettering")]
+    assert run.confirmed() and all(run.blocks[bid]["rag_eligible"] for bid in ("b0", "b1", "pic"))
+
+
+# A picture Word keeps as a drawing: the page paints it in strokes or fragments and prints its words.
+
+CHART = ["入會年度", "新會員人數", "續訂會員數", "2031", "1,250"]
+
+
+def _drawn(run, lines=CHART):
+    """One more picture, which no reader was given and whose page prints its lettering as text."""
+    run.add_picture("chart", drafted=lines)
+
+
+@pytest.mark.asyncio
+async def test_a_picture_its_page_prints_as_text_is_confirmed_by_the_print(tmp_path, monkeypatch):
+    run = Run(tmp_path, monkeypatch, POSTER, "\n".join(POSTER), POSTER, printed=[*TEXTS, *CHART])
+    _drawn(run)
+
+    await run.review()
+
+    assert run.model.asked("audit_page") == []
+    assert (run.page["status"], run.page["reason"]) == ("verified", "native_text_and_picture_lettering_match")
+    assert run.page["picture_lettering"]["chart"]["evidence"] == "lettering_printed"
+    assert run.blocks["chart"]["rag_eligible"]
+
+
+@pytest.mark.asyncio
+async def test_a_line_the_page_prints_otherwise_holds_the_drawn_picture(tmp_path, monkeypatch):
+    run = Run(tmp_path, monkeypatch, POSTER, "\n".join(POSTER), POSTER, printed=[*TEXTS, *CHART])
+    _drawn(run, [*CHART[:4], "1,280"])
+
+    await run.review()
+
+    assert [(i["block_id"], i["failure_kind"]) for i in run.page["image_issues"]] == [("chart", "reading_disagreement")]
+    assert "1,280 -> 1250" in run.page["image_issues"][0]["detail"]
+
+
+@pytest.mark.asyncio
+async def test_words_the_page_prints_do_not_confirm_a_picture_it_paints_from_pixels(tmp_path, monkeypatch):
+    # The print reads a drawing's own words. Beside a photograph it is other text, which may repeat a misreading.
+    drafted = [*POSTER, "雲朵水餉買二送一"]
+    run = await Run(tmp_path, monkeypatch, drafted, "\n".join(POSTER), [*POSTER, "雲朵水餃買三送一"],
+                    printed=[*TEXTS, *drafted]).review()
+
+    assert [(i["block_id"], i["failure_kind"]) for i in run.page["image_issues"]] == [("pic", "reading_disagreement")]
+    assert "printed" not in run.page["picture_lettering"]["pic"]["disputed"][0]
+
+
+@pytest.mark.asyncio
+async def test_a_page_drawing_a_picture_in_parts_is_not_held_for_how_many_it_paints(tmp_path, monkeypatch):
+    # One slide kept as an SVG was painted as 33 fragments.
+    run = Run(tmp_path, monkeypatch, POSTER, "\n".join(POSTER), POSTER, printed=[*TEXTS, *CHART])
+    _drawn(run)
+    for index in range(3):
+        fragment = tmp_path / f"fragment{index}.png"
+        Image.new("RGB", (40 + index, 30), (10, 80 * index, 200)).save(fragment)
+        with fitz.open(tmp_path / "rendered.pdf") as pdf:
+            pdf[0].insert_image(fitz.Rect(400, 400 + 40 * index, 440, 430 + 40 * index), filename=str(fragment))
+            pdf.saveIncr()
+
+    await run.review()
+
+    assert run.model.asked("audit_page") == [] and run.page["status"] == "verified"
+
+
+@pytest.mark.asyncio
+async def test_a_painted_picture_more_than_was_parsed_holds_the_page_where_all_its_pictures_are_painted(tmp_path, monkeypatch):
+    run = Run(tmp_path, monkeypatch, POSTER, "\n".join(POSTER), POSTER)
+    extra = tmp_path / "unparsed.png"
+    Image.new("RGB", (90, 60), (200, 40, 0)).save(extra)
+    with fitz.open(tmp_path / "rendered.pdf") as pdf:
+        pdf[0].insert_image(fitz.Rect(400, 400, 490, 460), filename=str(extra))
+        pdf.saveIncr()
+
+    await run.review()
+
+    assert run.model.asked("audit_page") == []
+    assert (run.page["status"], run.page["reason"]) == ("needs_review", "native_text_unproven")
+    assert run.page["review"]["issues"] == ["2 drawn picture(s) on the page, 1 parsed"]
+    assert all(run.blocks[bid]["rag_eligible"] for bid in ("b0", "b1", "pic"))
 
 
 @pytest.mark.asyncio
@@ -504,6 +652,40 @@ async def test_a_picture_with_lines_only_the_draft_has_says_so(tmp_path, monkeyp
 
     assert ("〔圖片內容：自動辨識；部分文字與第二次讀圖或文字辨識相符，其餘未核對〕"
             in (tmp_path / "outputs/delivery.md").read_text())
+
+
+@pytest.mark.asyncio
+async def test_a_picture_its_readers_found_no_lettering_on_says_so(tmp_path, monkeypatch):
+    run = Run(tmp_path, monkeypatch, [], "", ["ミ"])
+    run.model.readings["poster.png"] = {"text": "A round emblem with three slanted strokes.", "kind": "visual_summary"}
+    await run.review()
+
+    finalize_delivery(run.output, tmp_path, run.settings)
+
+    assert "〔圖片內容：自動辨識；第二次讀圖或文字辨識也沒有讀到文字〕" in (tmp_path / "outputs/delivery.md").read_text()
+    assert _evidence(tmp_path)["pic"] == "no_lettering"
+
+
+@pytest.mark.asyncio
+async def test_a_picture_confirmed_by_what_its_page_prints_says_so(tmp_path, monkeypatch):
+    run = Run(tmp_path, monkeypatch, POSTER, "\n".join(POSTER), POSTER, printed=[*TEXTS, *CHART])
+    _drawn(run)
+    await run.review()
+
+    finalize_delivery(run.output, tmp_path, run.settings)
+
+    assert "〔圖片內容：自動辨識；文字與原檔頁面印出的文字相符〕" in (tmp_path / "outputs/delivery.md").read_text()
+    assert _evidence(tmp_path)["chart"] == "lettering_printed"
+
+
+@pytest.mark.asyncio
+async def test_word_text_on_a_page_held_for_a_line_nobody_parsed_is_still_source_text(tmp_path, monkeypatch):
+    run = await Run(tmp_path, monkeypatch, POSTER, "\n".join(POSTER), POSTER,
+                    printed=[*TEXTS, "活動期間：三月一日至三月七日"]).review()
+
+    finalize_delivery(run.output, tmp_path, run.settings)
+
+    assert _evidence(tmp_path) == {"b0": "source_text", "b1": "source_text", "pic": "lettering_match"}
 
 
 @pytest.mark.asyncio
@@ -857,3 +1039,51 @@ async def test_a_run_that_ends_early_leaves_no_picture_reading_behind(tmp_path, 
     await orchestrator.execute("r")
 
     assert seen["task"].cancelled()
+
+
+def _report_with_a_drawn_chart(tmp_path, monkeypatch, second_page):
+    """Two pages; between a paragraph of the first and one of the second, a picture no page render matched."""
+    from app.adapters import ocr as ocr_adapter
+
+    texts = ["一、會員分析", "下圖為歷年會員統計。", "二、結論"]
+    ir, word = _word_fixture(tmp_path, monkeypatch, [texts[:2], [*second_page, texts[2]]], texts)
+    ir.blocks[2].reading_order = 3
+    ir.blocks.insert(2, Block(block_id="chart", type=BlockType.IMAGE, page_idx=0, reading_order=2, payload={
+        "img_path": "images/chart.png", "caption": "", "word_source": {"source": "native_docx", "block_index": 2}}))
+    (tmp_path / "outputs/enrichments.jsonl").write_text(json.dumps({
+        "block_id": "chart", "kind": "figure_description", "input": {}, "output": {
+            "semantic_caption": CAPTION, "image_type": "chart", "structured_content": "", "all_text": CHART,
+            "facts": [], "keywords": []}}, ensure_ascii=False) + "\n")
+    package(tmp_path, ir)
+    monkeypatch.setattr(ocr_adapter, "ocr_python", lambda: None)
+    return ir, word
+
+
+@pytest.mark.asyncio
+async def test_a_drawn_picture_without_a_page_is_put_on_the_page_that_prints_its_lettering(tmp_path, monkeypatch):
+    # Four pictures of a 61-page report had no page: a chart kept as a metafile and three slides kept as SVG.
+    ir, word = _report_with_a_drawn_chart(tmp_path, monkeypatch, CHART)
+    model = Readers({})
+
+    _, report = await DocumentReview(config(), model, model).run(ir, tmp_path, source_path=word)
+
+    blocks = {b["block_id"]: b for b in report["blocks"]}
+    assert blocks["chart"]["source_pages"] == [1] and blocks["chart"]["rag_eligible"]
+    assert model.calls == []
+    assert [(p["status"], p["reason"]) for p in report["pages"]] == [
+        ("verified", "native_word_text_layer_match"), ("verified", "native_text_and_picture_lettering_match")]
+    recorded = json.loads(next((tmp_path / "agentic/evidence").glob("review-*/word-page-mapping.json")).read_text())
+    assert recorded["blocks"]["chart"]["method"] == "printed_lettering"
+    assert recorded["blocks"]["chart"]["page_interval"] == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_a_picture_no_page_prints_stays_without_a_page(tmp_path, monkeypatch):
+    ir, word = _report_with_a_drawn_chart(tmp_path, monkeypatch, [])
+    model = Readers({})
+
+    _, report = await DocumentReview(config(), model, model).run(ir, tmp_path, source_path=word)
+
+    blocks = {b["block_id"]: b for b in report["blocks"]}
+    assert blocks["chart"]["source_pages"] == [] and blocks["chart"]["reason"] == "unmapped_source_block"
+    assert model.calls == []

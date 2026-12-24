@@ -86,17 +86,21 @@ def _parse_word_document(input_path: Path, output_dir: Path) -> WordParseResult:
     chart_count = diagram_count = 0
     unread_drawings: list[str] = []
     recent_texts: list[str] = []
-    exported_images: dict[str, _ImageExport] = {}
+    exported_images: dict[tuple[str, str], _ImageExport] = {}
 
-    def append_image(rel_id, block_idx, caption=None, **location):
+    def append_image(rel_id, block_idx, caption=None, holder=None, **location):
+        """``holder`` is the part that names the picture, where that is not the document body."""
         nonlocal image_count
-        image = _export_image(document, rel_id, output_root, exported_images, image_count)
+        image = _export_image(holder or document.part, rel_id, output_root, exported_images, image_count)
         if not image:
             return
         image_count += 1
+        if holder is not None:
+            location["part"] = str(holder.partname)
+        location["caption_origin"] = ("table_location" if "cell_path" in location
+                                      else "page_position" if caption else "neighboring_text")
         caption = caption or _image_caption(recent_texts, image_count)
         location["caption_is_context"] = True
-        location["caption_origin"] = "table_location" if "cell_path" in location else "neighboring_text"
         content_items.append({
             "type": "image", "img_path": image.relative_path,
             "img_caption": [caption], "img_footnote": [], "page_idx": 0, "bbox": [0, 0, 0, 0],
@@ -154,7 +158,15 @@ def _parse_word_document(input_path: Path, output_dir: Path) -> WordParseResult:
                 markdown_lines.extend([line, ""])
                 paragraph_count += 1
 
-    for block_idx, block in enumerate(_iter_block_items(document)):
+    blocks = list(_iter_block_items(document))
+    first_pages = _first_page_pictures(document, [block._element for block in blocks])
+
+    def append_first_page_pictures(block_idx):
+        for holder, rel_id, caption in first_pages.get(block_idx, ()):
+            append_image(rel_id, block_idx, caption, holder=holder)
+
+    for block_idx, block in enumerate(blocks):
+        append_first_page_pictures(block_idx)
         if isinstance(block, Paragraph):
             text = _paragraph_text(block)
             if text:
@@ -235,6 +247,7 @@ def _parse_word_document(input_path: Path, output_dir: Path) -> WordParseResult:
                              caption_is_context=True)
             append_drawings(block._tbl, block_idx)
             append_notes(block._tbl, block_idx)
+    append_first_page_pictures(len(blocks))
 
     if not content_items:
         return WordParseResult(
@@ -596,17 +609,51 @@ def _table_image_refs(table, path=(), table_index=0):
             column += int(tc.grid_span)
 
 
+def _first_page_pictures(document: DocumentType, blocks: list) -> dict[int, list[tuple[Any, str, str]]]:
+    """Pictures each section draws once, in the header and footer of its first page.
+
+    Keyed by the index in ``blocks`` (the body's paragraphs and tables) of the block its section
+    starts with: (the header or footer part, the picture's relationship there, a caption). A
+    section draws them only with "different first page" on, and without a header of its own it
+    draws the one of the section before it. Headers and footers that run through a section are
+    page furniture and are left out, as their text is.
+    """
+    position = {element: index for index, element in enumerate(blocks)}
+    found: dict[int, list[tuple[Any, str, str]]] = {}
+    held: dict[str, Any] = {}
+    start = 0
+    for section in document.sections:
+        properties = section._sectPr
+        for kind in ("header", "footer"):
+            reference = properties.find(f"{qn('w:' + kind + 'Reference')}[@{qn('w:type')}='first']")
+            if reference is not None:
+                held[kind] = document.part.related_parts.get(reference.get(qn("r:id")))
+        if properties.titlePg_val:
+            for kind, caption in (("header", "頁首圖片"), ("footer", "頁尾圖片")):
+                holder = held.get(kind)
+                element = getattr(holder, "element", None)
+                for blip in element.iter(qn("a:blip")) if element is not None else ():
+                    if rel_id := blip.get(qn("r:embed")) or blip.get(qn("r:link")):
+                        found.setdefault(start, []).append((holder, rel_id, caption))
+        # A section ends with the paragraph that carries its properties; the last one ends the body.
+        paragraph = properties.getparent().getparent() if properties.getparent().tag == qn("w:pPr") else None
+        start = position[paragraph] + 1 if paragraph in position else len(blocks)
+    return found
+
+
 def _export_image(
-    document: DocumentType,
+    holder: Any,
     rel_id: str,
     output_root: Path,
-    exported_images: dict[str, _ImageExport],
+    exported_images: dict[tuple[str, str], _ImageExport],
     image_count: int,
 ) -> _ImageExport | None:
-    if rel_id in exported_images:
-        return exported_images[rel_id]
+    """The picture ``holder`` (the document body, or a header or footer part) names ``rel_id``."""
+    key = (str(holder.partname), rel_id)
+    if key in exported_images:
+        return exported_images[key]
 
-    image_part = document.part.related_parts.get(rel_id)
+    image_part = holder.related_parts.get(rel_id)
     if not image_part or not getattr(image_part, "blob", b""):
         return None
 
@@ -633,7 +680,7 @@ def _export_image(
         filename=filename,
         sha256=hashlib.sha256(image_part.blob).hexdigest(),
     )
-    exported_images[rel_id] = export
+    exported_images[key] = export
     return export
 
 

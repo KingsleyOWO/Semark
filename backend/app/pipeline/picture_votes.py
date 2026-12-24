@@ -514,8 +514,8 @@ def _otherwise(folded, reader, *, letters):
     return ""
 
 
-def judge_lettering(lettering, reading_text, ocr_lines, *, independent=True):
-    """Each delivered line of a picture's lettering against its two other readers.
+def judge_lettering(lettering, reading_text, ocr_lines, *, independent=True, printed=None, found_none=False):
+    """Each delivered line of a picture's lettering against its other readers.
 
     A line is ``backed`` when another reader reads it alike, whatever the third reads. It is
     ``disputed`` when none does and one reads it otherwise, ``alone`` when the others have
@@ -525,28 +525,51 @@ def judge_lettering(lettering, reading_text, ocr_lines, *, independent=True):
     one. A second reading by the drafting model itself (``independent``
     false) backs nothing: one model reading and reviewing passed 9 pictures of 30 with
     misread words (2026-12-22).
+
+    ``printed`` are the lines the picture's page prints as text outside its paragraphs and
+    tables, given for a picture the page draws rather than paints (a chart kept as a drawing):
+    a reader that misreads nothing. Every line backed by it is a ``lettering_printed``.
+
+    ``found_none`` says the second reading reported a picture with no lettering at all; what it
+    wrote then describes the picture and reads no line. A picture delivering no lettering is
+    ``confirmed`` (``no_lettering``) when an independent reader looked (that second reading, or
+    PaddleOCR: ``ocr_lines`` is None when it did not) and none read any. Lettering another reader
+    did read is ``missed``; a stroke PaddleOCR takes for a character or two is not lettering.
     """
-    reader, ocr = _Reader((reading_text or "").split("\n")), _Reader([str(line) for line in ocr_lines or []])
+    reader = _Reader([] if found_none else (reading_text or "").split("\n"))
+    ocr, page = _Reader([str(line) for line in ocr_lines or []]), _Reader([str(line) for line in printed or []])
     verdict = {"backed": [], "disputed": [], "alone": [], "unread": []}
+    in_print = []
     for line in (line for entry in lettering or [] if isinstance(entry, str) for line in entry.split("\n")):
         folded = _Line(line).folded
         if not folded:
             continue
         if _HOLE in folded:
             verdict["unread"].append(line)
+        elif _alike(folded, page):
+            verdict["backed"].append(line)
+            in_print.append(line)
         elif independent and _alike(folded, reader) or _alike(folded, ocr):
             verdict["backed"].append(line)
-        elif (second := _otherwise(folded, reader, letters=True)) or _otherwise(folded, ocr, letters=False):
+        elif ((second := _otherwise(folded, reader, letters=True)) or _otherwise(folded, ocr, letters=False)
+              or _otherwise(folded, page, letters=True)):
             verdict["disputed"].append({"delivered_line": line, "second_reading": second,
-                                        "ocr": _otherwise(folded, ocr, letters=False)})
+                                        "ocr": _otherwise(folded, ocr, letters=False),
+                                        **({} if printed is None else {"printed": _otherwise(folded, page, letters=True)})})
         else:
             verdict["alone"].append(line)
     if not any(verdict.values()):
-        status = "nothing"
-    elif verdict["disputed"]:
+        missed = [line.raw.strip() for own in (reader, ocr) for line in own.lines
+                  if len(line.folded) > STRAY or _HOLE in line.folded]
+        looked = independent and found_none or ocr_lines is not None
+        status = "missed" if missed else "confirmed" if looked else "unread"
+        return {"status": status, "evidence": "no_lettering" if status == "confirmed" else None, **verdict,
+                "missed": missed}
+    if verdict["disputed"]:
         status = "disputed"
     else:
         status = "confirmed" if verdict["backed"] else "unread"
     evidence = None if status != "confirmed" else (
-        "lettering_partial" if verdict["alone"] or verdict["unread"] else "lettering_match")
+        "lettering_partial" if verdict["alone"] or verdict["unread"] else
+        "lettering_printed" if in_print == verdict["backed"] else "lettering_match")
     return {"status": status, "evidence": evidence, **verdict}

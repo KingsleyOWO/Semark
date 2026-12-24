@@ -231,11 +231,11 @@ def test_title_and_axes_of_a_word_chart_are_part_of_its_block(tmp_path):
 
 def test_line_printed_inside_a_drawn_chart_belongs_to_the_picture_that_delivers_it(tmp_path):
     blocks = [_text("b0", "會員分析", 0)]
-    pages = [["會員分析", "首購年度", "回購人數"]]
+    pages = [["會員分析", "入會年度", "續訂人數"]]
 
-    assert _check(tmp_path, pages, blocks, {"b0": [0]}, picture_text="首購年度\n回購人數") is None
-    reason = _check(tmp_path, pages, blocks, {"b0": [0]}, picture_text="首購年度")
-    assert reason and "回購人數" in reason
+    assert _check(tmp_path, pages, blocks, {"b0": [0]}, picture_text="入會年度\n續訂人數") is None
+    reason = _check(tmp_path, pages, blocks, {"b0": [0]}, picture_text="入會年度")
+    assert reason and "續訂人數" in reason
 
 
 def test_paragraph_running_over_the_page_break_keeps_its_place_in_the_order(tmp_path):
@@ -296,6 +296,43 @@ def test_blocks_delivered_in_another_order_are_still_refused(tmp_path):
     documents = list(reversed(_delivered(blocks)[0]))
 
     assert _check(tmp_path, [["執行進度", "執行期間"]], blocks, {"b0": [0], "b1": [0]}, documents=documents)
+
+
+def _titled(blocks, title):
+    """The delivery as packaged: the document's title heads its file, the other blocks follow in their order."""
+    rest = [b for b in blocks if b is not title]
+    return [{"file": "outputs/documents/main.md", "paragraph": 0, "text": f"# {title.get_text()}\n",
+             "block_ids": [title.block_id], "binding": "source_text"},
+            *({"file": "outputs/documents/main.md", "paragraph": i, "text": b.get_text(),
+               "block_ids": [b.block_id], "binding": "source_text"} for i, b in enumerate(rest, 1))]
+
+
+def test_the_title_a_delivery_opens_its_file_with_is_not_out_of_order(tmp_path):
+    # A cover printing a contract number above the title went to a model audit for its order alone (2026-12-24).
+    blocks = [_text("b0", "合約編號：示範001", 0), _text("b1", "結案報告書", 1), _text("b2", "執行單位：晴空茶坊", 2)]
+
+    assert _check(tmp_path, [["合約編號：示範001", "結案報告書", "執行單位：晴空茶坊"]], blocks,
+                  {"b0": [0], "b1": [0], "b2": [0]}, documents=_titled(blocks, blocks[1])) is None
+
+
+def test_blocks_after_the_title_delivered_in_another_order_are_still_refused(tmp_path):
+    blocks = [_text("b0", "合約編號：示範001", 0), _text("b1", "結案報告書", 1), _text("b2", "執行單位：晴空茶坊", 2),
+              _text("b3", "執行期間：一月至六月", 3)]
+    documents = _titled([blocks[0], blocks[1], blocks[3], blocks[2]], blocks[1])
+
+    assert _check(tmp_path, [["合約編號：示範001", "結案報告書", "執行單位：晴空茶坊", "執行期間：一月至六月"]], blocks,
+                  {b.block_id: [0] for b in blocks}, documents=documents) == "delivered out of reading order"
+
+
+def test_a_heading_delivered_ahead_of_its_place_further_down_the_file_is_still_refused(tmp_path):
+    blocks = [_text("b0", "一、計畫概述", 0), _text("b1", "本計畫輔導三家門市。", 1), _text("b2", "二、執行成果", 2)]
+    documents = [{"file": "outputs/documents/main.md", "paragraph": i, "text": text, "block_ids": [bid],
+                  "binding": "source_text"}
+                 for i, (bid, text) in enumerate([("b0", "# 一、計畫概述\n"), ("b2", "# 二、執行成果\n"),
+                                                  ("b1", "本計畫輔導三家門市。")])]
+
+    assert _check(tmp_path, [["一、計畫概述", "本計畫輔導三家門市。", "二、執行成果"]], blocks,
+                  {"b0": [0], "b1": [0], "b2": [0]}, documents=documents) == "delivered out of reading order"
 
 
 def _parts(block_id, *contents):
@@ -371,3 +408,202 @@ def test_a_page_of_pictures_drawing_one_more_than_was_parsed_is_left_to_the_mode
 
 def test_a_page_with_no_block_and_no_picture_is_left_to_the_model(tmp_path):
     assert _only_pictures(NativePageText(_pdf(tmp_path, [["孤立的一行"]]))) == "page_has_no_blocks"
+
+
+# Run of 2026-12-24 (61 pages): one finding failed a whole page, and the page then went to a model
+# audit. Seven pages did, five failed there, and 18 paragraphs and tables the print proves word for
+# word were held back with them. Below, each block is proven by itself and the page's own
+# findings (a line or a picture nobody parsed) are kept apart from its blocks.
+
+def _examine(tmp_path, pages, blocks, mapping, target=0, chunks=None, **extra):
+    evidence = NativePageText(_pdf(tmp_path, pages))
+    on_page = [b for b in blocks if target in mapping[b.block_id]]
+    nearby = [b for b in blocks if b not in on_page and set(mapping[b.block_id]) & {target - 1, target + 1}]
+    delivered = _delivered(blocks)
+    return evidence.examine(target, on_page, mapping, documents=delivered[0],
+                            chunks=delivered[1] if chunks is None else chunks, chunks_required=True,
+                            nearby=nearby, **extra)
+
+
+def test_a_page_with_nothing_to_object_to_is_proven(tmp_path):
+    blocks = [_text("b0", "一、計畫摘要", 0), _text("b1", "本計畫協助企業建立品牌識別。", 1)]
+
+    proof = _examine(tmp_path, [["一、計畫摘要", "本計畫協助企業建立品牌識別。"]], blocks, {"b0": [0], "b1": [0]})
+
+    assert proof.proven and not proof.faults and not proof.loose and not proof.order
+
+
+def test_a_block_the_page_does_not_print_fails_alone(tmp_path):
+    blocks = [_text("b0", "結案報告書", 0), _text("b1", "合約編號：示範001", 1), _text("b2", "執行單位：晴空茶坊", 2)]
+
+    proof = _examine(tmp_path, [["結案報告書", "合約編號：示", "執行單位：晴空茶坊"]], blocks,
+                     {"b0": [0], "b1": [0], "b2": [0]})
+
+    assert list(proof.faults) == ["b1"]
+    assert proof.faults["b1"].startswith("not printed on its source page(s): 合約編號示範001")
+    # The part of it the page does print is its own, not a line nobody parsed.
+    assert proof.loose == [] and not proof.proven
+
+
+def test_every_block_that_fails_is_named_with_its_own_reason(tmp_path):
+    blocks = [_text("b0", "品牌定位", 0), _text("b1", "品牌承諾", 1), _text("b2", "品牌個性", 2)]
+    chunks = [{"chunk_id": "c0", "content": "品牌定位品牌個性", "block_ids": ["b0", "b2"]}]
+
+    proof = _examine(tmp_path, [["品牌定位", "品牌承諾"]], blocks, {"b0": [0], "b1": [0], "b2": [0]}, chunks=chunks)
+
+    assert proof.faults == {"b1": "not delivered in its chunks: 品牌承諾",
+                            "b2": "not printed on its source page(s): 品牌個性"}
+
+
+def test_a_printed_line_nobody_parsed_is_the_pages_finding_and_fails_no_block(tmp_path):
+    blocks = [_text("b0", "結案報告書", 0)]
+
+    proof = _examine(tmp_path, [["結案報告書", "活動期間：三月一日", "活動地點：晴空茶坊"]], blocks, {"b0": [0]})
+
+    assert proof.faults == {}
+    assert proof.loose == ["printed line not in the parse: 活動期間三月一日", "printed line not in the parse: 活動地點晴空茶坊"]
+
+
+def test_a_drawn_picture_nobody_parsed_is_the_pages_finding_and_fails_no_block(tmp_path):
+    evidence = _with_pictures(tmp_path, ["品牌定位"], count=2)
+    blocks = [_text("b0", "品牌定位", 0)]
+    documents, chunks = _delivered(blocks)
+
+    proof = evidence.examine(0, blocks, {"b0": [0]}, documents=documents, chunks=chunks, chunks_required=True,
+                             expected_pictures=1)
+
+    assert proof.faults == {} and proof.loose == ["2 drawn picture(s) on the page, 1 parsed"]
+
+
+def test_a_page_holding_a_picture_drawn_in_parts_is_not_held_to_a_count_of_them(tmp_path):
+    # A picture Word keeps as a vector drawing is painted as dozens of fragments: 33 on one page for one picture.
+    evidence = _with_pictures(tmp_path, ["品牌定位"], count=2)
+    blocks = [_text("b0", "品牌定位", 0)]
+    documents, chunks = _delivered(blocks)
+
+    proof = evidence.examine(0, blocks, {"b0": [0]}, documents=documents, chunks=chunks, chunks_required=True,
+                             expected_pictures=None)
+
+    assert proof.proven
+
+
+def test_a_block_that_is_no_plain_word_text_fails_alone(tmp_path):
+    blocks = [_text("b0", "品牌定位", 0), _text("b1", "品牌承諾", 1)]
+    blocks[1].payload["agentic_gap"] = {"reason": "x"}
+
+    proof = _examine(tmp_path, [["品牌定位", "品牌承諾"]], blocks, {"b0": [0], "b1": [0]})
+
+    assert proof.faults == {"b1": "not a plain native Word block"}
+
+
+def test_a_page_printing_only_the_end_of_the_cell_before_it_is_proven_with_no_block_of_its_own(tmp_path):
+    # One page of the report held nothing but 「（綁定率5%）」-like words: the last line of the row above.
+    pages = [["方案說明", "年繳方案享有專屬折扣"], ["（續約率八成）"], ["下一章"]]
+    blocks = [_text("b0", "方案說明", 0), _table("t1", [["年繳方案享有專屬折扣（續約率八成）"]], 1), _text("b2", "下一章", 2)]
+
+    proof = _examine(tmp_path, pages, blocks, {"b0": [0], "t1": [0], "b2": [2]}, target=1)
+
+    assert proof.proven
+
+
+def test_a_page_with_no_block_printing_a_line_nobody_parsed_is_not_proven(tmp_path):
+    pages = [["方案說明"], ["孤立的一行"], ["下一章"]]
+    blocks = [_text("b0", "方案說明", 0), _text("b2", "下一章", 1)]
+
+    proof = _examine(tmp_path, pages, blocks, {"b0": [0], "b2": [2]}, target=1)
+
+    assert proof.loose == ["printed line not in the parse: 孤立的一行"]
+
+
+def test_an_empty_page_is_proven(tmp_path):
+    pages = [["方案說明"], [], ["下一章"]]
+    blocks = [_text("b0", "方案說明", 0), _text("b2", "下一章", 1)]
+
+    assert _examine(tmp_path, pages, blocks, {"b0": [0], "b2": [2]}, target=1).proven
+
+
+def test_a_page_with_no_block_and_no_words_that_draws_a_figure_is_not_proven(tmp_path):
+    path = _pdf(tmp_path, [["方案說明"], [], ["下一章"]])
+    with fitz.open(path) as pdf:
+        pdf[1].draw_rect(fitz.Rect(80, 120, 380, 420), color=(0, 0, 1), fill=(0.8, 0.9, 1))
+        pdf[1].draw_circle(fitz.Point(230, 270), 90, color=(1, 0, 0))
+        pdf.saveIncr()
+
+    proof = NativePageText(path).examine(1, [], {}, documents=[], chunks=[], chunks_required=True)
+
+    assert proof.loose == ["the page draws shapes and holds no parsed block"]
+
+
+def test_rules_and_cell_borders_on_a_page_with_no_block_are_no_figure(tmp_path):
+    path = _pdf(tmp_path, [["方案說明"], [], ["下一章"]])
+    with fitz.open(path) as pdf:
+        pdf[1].draw_line(fitz.Point(60, 80), fitz.Point(500, 80))
+        pdf[1].draw_rect(fitz.Rect(60, 100, 500, 101), fill=(0, 0, 0))
+        pdf.saveIncr()
+
+    assert NativePageText(path).examine(1, [], {}, documents=[], chunks=[], chunks_required=True).proven
+
+
+def test_blocks_printed_in_another_order_leave_the_order_open_and_fail_no_block(tmp_path):
+    blocks = [_text("b0", "第一段", 0), _text("b1", "第二段", 1)]
+
+    proof = _examine(tmp_path, [["第二段", "第一段"]], blocks, {"b0": [0], "b1": [0]})
+
+    assert proof.faults == {} and proof.loose == []
+    assert proof.order == ["b1: printed out of reading order"]
+
+
+def test_the_first_finding_of_a_page_is_what_the_whole_page_check_answers(tmp_path):
+    blocks = [_text("b0", "品牌定位", 0), _text("b1", "品牌承諾", 1)]
+
+    assert _check(tmp_path, [["品牌定位", "活動期間"]], blocks, {"b0": [0], "b1": [0]}) == (
+        "b1: not printed on its source page(s): 品牌承諾")
+
+
+# Word keeps some pictures as drawings (a metafile, an SVG beside a PNG). The page then paints strokes
+# or fragments no pixel comparison matches, and prints the picture's words in its text layer: on one
+# page 84 of a chart's 92 delivered lines stood there as lines of their own (2026-12-24).
+
+CHART = ["入會年度", "新會員人數", "續訂會員數", "2031", "1,250", "41.75%"]
+
+
+def test_the_page_printing_a_pictures_lettering_is_found_among_the_pages_it_may_be_on(tmp_path):
+    evidence = NativePageText(_pdf(tmp_path, [["會員分析", "下圖為歷年統計"], [*CHART, "5"], ["結論"]]))
+
+    assert evidence.page_printing([*CHART, "資料來源：本公司整理"], [0, 1, 2]) == 1
+    assert evidence.prints(1, CHART) and not evidence.prints(0, CHART)
+
+
+def test_lettering_two_pages_print_alike_is_on_neither_for_sure(tmp_path):
+    evidence = NativePageText(_pdf(tmp_path, [CHART, CHART]))
+
+    assert evidence.page_printing(CHART, [0, 1]) is None
+
+
+def test_a_line_or_two_printed_alike_does_not_place_a_picture(tmp_path):
+    evidence = NativePageText(_pdf(tmp_path, [["入會年度", "新會員人數", "其他內容"], ["結論"]]))
+
+    assert evidence.page_printing(CHART, [0, 1]) is None
+
+
+def test_numbers_and_short_labels_are_met_by_accident_and_place_no_picture(tmp_path):
+    evidence = NativePageText(_pdf(tmp_path, [["2031", "715", "62%", "480", "一月", "二月", "三月"], ["結論"]]))
+
+    assert evidence.page_printing(["2031", "715", "62%", "480", "一月", "二月", "三月"], [0, 1]) is None
+
+
+def test_a_page_printing_a_small_part_of_long_lettering_is_not_its_page(tmp_path):
+    evidence = NativePageText(_pdf(tmp_path, [CHART[:3], ["結論"]]))
+    slide = [*CHART[:3], *(f"第{i}項服務內容說明" for i in range(12))]
+
+    assert evidence.page_printing(slide, [0, 1]) is None
+
+
+def test_values_of_a_word_chart_the_page_does_not_print_fail_it_with_their_origin(tmp_path):
+    blocks = [_text("b0", "營收概況", 0),
+              _chart("t1", [["項目", "數值"], ["2019", "120"]], 1, table_caption="歷年營收", table_footnote=["座標軸：年度、金額"])]
+
+    proof = _examine(tmp_path, [["營收概況", "歷年營收", "年度", "金額"]], blocks, {"b0": [0], "t1": [0]})
+
+    assert proof.loose == [] and list(proof.faults) == ["t1"]
+    assert proof.faults["t1"] == "values of a Word chart, taken from the data the file stores; the page does not print: 2019"

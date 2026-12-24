@@ -7,7 +7,7 @@ from pathlib import Path
 
 from app.pipeline.delivery import atomic_write_json
 
-PIPELINE_REVISION = "delivery-v20.38-pictures-read-by-three-20261223.6"
+PIPELINE_REVISION = "delivery-v20.39-each-block-judged-alone-20261224.1"
 
 
 def execution_fingerprint(config: dict, source_sha: str) -> str:

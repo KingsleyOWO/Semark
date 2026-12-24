@@ -55,7 +55,7 @@ MinerU 可用三種部署方式執行：
 sudo apt install libreoffice
 ```
 
-若要啟用模型補強，請在 `backend/.env` 設定 VLM。Enrichment model 用於表單抽取與視覺理解；Reviewer model 用於最後 quality gate 的審核與受控修復。若 reviewer model 未設定，會沿用 enrichment model。
+若要啟用模型補強，請在 `backend/.env` 設定 VLM。Enrichment model 用於表單抽取與視覺理解（起草）；Reviewer model 用於核對：Word 檔的每張圖由它在看不到初稿的情況下重讀一次，PDF 與掃描檔由它逐頁審查。若 reviewer model 未設定，會沿用 enrichment model；建議設成不同的模型，見下方「審查模型與 OCR」。
 
 ```env
 SEMARK_VLM_BASE_URL=http://127.0.0.1:11434/v1
@@ -170,7 +170,7 @@ docker compose up --build
 
 Full image 會安裝 backend `.[mineru]`、PyMuPDF、LibreOffice、中文 CJK fonts、MinerU pipeline extras、受限制版本的 PyTorch 2.6/2.7 與 torchvision，以及 MinerU pipeline backend 需要的 `six`。它會提供 `mineru` CLI，並把 workspace 與 MinerU/model cache 放在 Docker volume。第一次 MinerU/model setup 可能依照 MinerU 上游行為與授權下載 cache 檔案。Full image 較大是正常的，因為 MinerU runtime 需要 PyTorch。
 
-`SEMARK_VLM_*` 用於 extraction/enrichment；`SEMARK_REVIEW_VLM_*` 用於最後 audit/repair checks，也可以指向更強的模型。若省略 reviewer 設定，會 fallback 到 enrichment model。若啟用 visual enrichment，所選模型必須支援 image input。
+`SEMARK_VLM_*` 用於 extraction/enrichment（起草）；`SEMARK_REVIEW_VLM_*` 用於核對（重讀圖片、逐頁審查），建議指向另一個模型。若省略 reviewer 設定，會 fallback 到 enrichment model。若啟用 visual enrichment，所選模型必須支援 image input。
 
 舊版 `DOC_PARSER_*` 環境變數仍會被接受以維持相容性，但新的文件與 Docker 設定都以 `SEMARK_*` 為主。
 
@@ -258,7 +258,18 @@ Ollama 請使用 `/v1` endpoint，例如 `http://127.0.0.1:11434/v1`，並設定
 支援兩種模型角色：
 
 - `SEMARK_VLM_*`：extraction/enrichment model，用於 Enrich stage 的表單、圖表、diagram 與可選表格處理。
-- `SEMARK_REVIEW_VLM_*`：reviewer model，用於最後 quality gate 審核產出的 semantic output，並輔助受控 repair checks。若未設定，reviewer 會 fallback 到 `SEMARK_VLM_*`。
+- `SEMARK_REVIEW_VLM_*`：reviewer model，用於核對。Word 檔的每張圖由它在看不到初稿的情況下重讀一次；PDF 與掃描檔由它逐頁對照原頁審查。若未設定，reviewer 會 fallback 到 `SEMARK_VLM_*`。
+
+### 審查模型與 OCR（Word 檔的三方讀圖）
+
+原生 Word 檔的圖片由三方各讀一次：起草模型的初稿、審查模型的重讀、OCR。另外兩方讀法一致而和初稿不同時才改初稿。
+
+- **審查模型請用和起草不同的模型。** 兩者是同一個模型時，它的重讀不算證據（同一個模型容易把同一個字再讀錯一次），只剩 OCR 可以核對。
+- **審查模型放在另一台伺服器會快很多。** 這時重讀圖片在起草期間同時進行，審查階段幾乎不用再等模型。和起草模型在同一台伺服器時，要等起草結束才讀。
+- **OCR 是選配。** 設定 `SEMARK_OCR_PYTHON_PATH`（指向裝了 `paddleocr` 的 Python）與 `SEMARK_OCR_MODEL_CACHE`（模型快取資料夾）後啟用。沒有 OCR 時，審查模型的重讀仍可核對圖上的字，但不會自動改初稿。預設的 Docker 映像不含 PaddleOCR。
+- **相關設定**（建立工作時放在 `config_overrides.agentic`）：`cross_reading`（預設 `true`；設成 `false` 時 Word 檔改回由模型逐頁審查）、`review_concurrency`（預設 4，可設 1–8，同時送給審查伺服器的請求數；審查伺服器是 Ollama 時固定一次一個）。
+
+做法與量測見 [backend/docs/agentic-processing.md](../backend/docs/agentic-processing.md)。
 
 預設沒有任何指令會把文件送到雲端模型；remote endpoints 必須由使用者明確設定才會啟用。
 

@@ -55,7 +55,7 @@ Install LibreOffice separately when you want local HTML, DOC, PPT, ODT, or ODP c
 sudo apt install libreoffice
 ```
 
-Then configure VLM in `backend/.env` if you want model-enriched forms, figures, diagrams, and semantic output. The enrichment model is used for form extraction and visual understanding. The reviewer model is used by the final quality gate for audit and controlled repair checks; leave it unset to reuse the enrichment model.
+Then configure VLM in `backend/.env` if you want model-enriched forms, figures, diagrams, and semantic output. The enrichment model is used for form extraction and visual understanding (drafting). The reviewer model verifies: it reads every picture of a Word file once more without seeing the draft, and audits PDFs and scans page by page. Leave it unset to reuse the enrichment model; a different model is recommended, see "Review model and OCR" below.
 
 ```env
 SEMARK_VLM_BASE_URL=http://127.0.0.1:11434/v1
@@ -171,7 +171,7 @@ docker compose up --build
 
 The full image installs the backend with `.[mineru]`, includes PyMuPDF, LibreOffice for HTML/Office conversion, Chinese CJK fonts, MinerU pipeline extras, constrained PyTorch 2.6/2.7 plus torchvision, and the small compatibility dependency `six` for the MinerU pipeline backend. It provides the `mineru` CLI and stores the workspace plus MinerU/model caches in Docker volumes. First-time MinerU/model setup may download cache files according to MinerU's own behavior and license. The full image is intentionally larger because MinerU requires PyTorch at runtime.
 
-`SEMARK_VLM_*` drives extraction/enrichment. `SEMARK_REVIEW_VLM_*` drives final audit/repair checks and can point to a stronger model; if omitted, it falls back to the enrichment model. The selected model must support image input when visual enrichment is enabled.
+`SEMARK_VLM_*` drives extraction/enrichment (drafting). `SEMARK_REVIEW_VLM_*` drives verification (second readings of pictures, page audits) and should preferably point to a different model; if omitted, it falls back to the enrichment model. The selected model must support image input when visual enrichment is enabled.
 
 Legacy `DOC_PARSER_*` environment variables are still accepted for backward compatibility, but new examples and Docker files use `SEMARK_*`.
 
@@ -260,7 +260,18 @@ For Ollama, use the `/v1` endpoint, for example `http://127.0.0.1:11434/v1`, and
 Two model roles are supported:
 
 - `SEMARK_VLM_*`: extraction/enrichment model used during the Enrich stage for forms, figures, diagrams, and optional table work.
-- `SEMARK_REVIEW_VLM_*`: reviewer model used by the final quality gate to audit the generated semantic output and guide controlled repair checks. If unset, the reviewer falls back to `SEMARK_VLM_*`.
+- `SEMARK_REVIEW_VLM_*`: reviewer model used for verification. It reads every picture of a Word file once more without seeing the draft, and audits PDFs and scans page by page against the source page. If unset, the reviewer falls back to `SEMARK_VLM_*`.
+
+### Review model and OCR (three readers for a Word file's pictures)
+
+Each picture of a native Word file is read by three readers: the drafting model's draft, the review model's second reading, and OCR. The draft is changed only where the other two agree against it.
+
+- **Use a review model different from the drafting model.** When they are the same model its second reading is not counted as evidence (one model tends to misread the same word the same way), which leaves OCR as the only check.
+- **A review model on another server is much faster.** The pictures are then read a second time while the drafts are being written, and the review stage hardly waits for a model. On the drafting model's own server the second readings start after drafting ends.
+- **OCR is optional.** Set `SEMARK_OCR_PYTHON_PATH` (a Python with `paddleocr` installed) and `SEMARK_OCR_MODEL_CACHE` (the model cache folder) to enable it. Without OCR the review model's second reading still checks the lettering, but drafts are never corrected. The default Docker image does not include PaddleOCR.
+- **Settings** (under `config_overrides.agentic` when creating a run): `cross_reading` (default `true`; `false` sends Word files back to page-by-page model review) and `review_concurrency` (default 4, 1 to 8: requests sent to the review server at once; a review server running Ollama always gets one at a time).
+
+How it works and what was measured: [backend/docs/agentic-processing.md](../backend/docs/agentic-processing.md) (Traditional Chinese).
 
 No default command sends documents to a cloud model; remote endpoints are opt-in through configuration.
 

@@ -123,7 +123,12 @@ def test_a_picture_in_a_one_page_table_takes_the_table_page(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_whole_picture_ocr_plan_runs_as_the_repair_that_reads_ocr_itself(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ocr_runtime", [None, "/opt/ocr/bin/python"], ids=["no OCR set up", "OCR set up"])
+async def test_a_whole_picture_ocr_plan_runs_as_the_repair_that_reads_ocr_itself(tmp_path, monkeypatch, ocr_runtime):
+    # With OCR set up a plan for it is priced, and dearer than the repair it stands for: the plan
+    # was refused as outside the allowance before it was read as that repair (found 2026-12-24,
+    # where the suite ran inside the service image, the one place OCR is set up).
+    monkeypatch.setattr(ocr, "ocr_python", lambda: ocr_runtime)
     model = RecoveryModel(actions=["ocr_image"])
     ir, owner, runner = await setup(tmp_path, model)
     _picture(runner, ir, "sign")

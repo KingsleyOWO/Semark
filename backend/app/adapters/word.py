@@ -88,8 +88,11 @@ def _parse_word_document(input_path: Path, output_dir: Path) -> WordParseResult:
     recent_texts: list[str] = []
     exported_images: dict[tuple[str, str], _ImageExport] = {}
 
-    def append_image(rel_id, block_idx, caption=None, holder=None, **location):
-        """``holder`` is the part that names the picture, where that is not the document body."""
+    def append_image(rel_id, block_idx, caption=None, holder=None, extent=None, **location):
+        """``holder`` is the part that names the picture, where that is not the document body.
+
+        ``extent`` is the size in points of the frame the file displays the picture in.
+        """
         nonlocal image_count
         image = _export_image(holder or document.part, rel_id, output_root, exported_images, image_count)
         if not image:
@@ -97,6 +100,8 @@ def _parse_word_document(input_path: Path, output_dir: Path) -> WordParseResult:
         image_count += 1
         if holder is not None:
             location["part"] = str(holder.partname)
+        if extent:
+            location["extent"] = extent
         location["caption_origin"] = ("table_location" if "cell_path" in location
                                       else "page_position" if caption else "neighboring_text")
         caption = caption or _image_caption(recent_texts, image_count)
@@ -162,8 +167,8 @@ def _parse_word_document(input_path: Path, output_dir: Path) -> WordParseResult:
     first_pages = _first_page_pictures(document, [block._element for block in blocks])
 
     def append_first_page_pictures(block_idx):
-        for holder, rel_id, caption in first_pages.get(block_idx, ()):
-            append_image(rel_id, block_idx, caption, holder=holder)
+        for holder, rel_id, caption, extent in first_pages.get(block_idx, ()):
+            append_image(rel_id, block_idx, caption, holder=holder, extent=extent)
 
     for block_idx, block in enumerate(blocks):
         append_first_page_pictures(block_idx)
@@ -200,8 +205,8 @@ def _parse_word_document(input_path: Path, output_dir: Path) -> WordParseResult:
                 markdown_lines.extend([box_text, ""])
                 paragraph_count += 1
 
-            for rel_id in _paragraph_image_rel_ids(block):
-                append_image(rel_id, block_idx)
+            for rel_id, extent in _paragraph_pictures(block):
+                append_image(rel_id, block_idx, extent=extent)
             append_drawings(block._p, block_idx)
             append_notes(block._p, block_idx)
             continue
@@ -237,12 +242,12 @@ def _parse_word_document(input_path: Path, output_dir: Path) -> WordParseResult:
             markdown_lines.append("")
             markdown_lines.append(table_html)
             markdown_lines.append("")
-            for number, (rel_id, cell_path, row_label) in enumerate(pictures, 1):
+            for number, (rel_id, extent, cell_path, row_label) in enumerate(pictures, 1):
                 position = " > ".join(f"第{cell['row'] + 1}列第{cell['column'] + 1}欄" for cell in cell_path)
                 label = f"{caption}／{position}／圖片{number}"
                 if row_label:
                     label += f"（{row_label}）"
-                append_image(rel_id, block_idx, label, parent_content_index=table_content_index,
+                append_image(rel_id, block_idx, label, extent=extent, parent_content_index=table_content_index,
                              table_caption=caption, cell_path=cell_path, row_label=row_label,
                              caption_is_context=True)
             append_drawings(block._tbl, block_idx)
@@ -545,7 +550,27 @@ def _format_number(value: int, fmt: str) -> str:
     return str(value)
 
 
-def _paragraph_image_rel_ids(paragraph: Paragraph) -> list[str]:
+EMU_PER_POINT = 12700
+
+
+def _display_size(blip) -> list[float] | None:
+    """Width and height in points of the frame the file displays a picture in.
+
+    None for a picture that is one shape of a group or the fill of a shape: the frame Word sizes
+    there holds more than the picture.
+    """
+    frame = blip
+    for _ in range(5):  # a:blip in pic:blipFill in pic:pic in a:graphicData in a:graphic in the frame
+        frame = frame.getparent() if frame is not None else None
+    extent = frame.find(qn("wp:extent")) if frame is not None and frame.tag in (qn("wp:inline"), qn("wp:anchor")) else None
+    try:
+        return [round(int(extent.get(axis)) / EMU_PER_POINT, 1) for axis in ("cx", "cy")]
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _paragraph_pictures(paragraph: Paragraph) -> list[tuple[str, list[float] | None]]:
+    """(relationship, displayed size) of each picture of a paragraph, in the order they are seen."""
     pictures = []
     for element in paragraph._p.iter(qn("a:blip")):
         rel_id = element.get(qn("r:embed")) or element.get(qn("r:link"))
@@ -564,7 +589,7 @@ def _paragraph_image_rel_ids(paragraph: Paragraph) -> list[str]:
                                      int(x.text), int(y.text), int(extent.get("cy")))
                 except (TypeError, ValueError):
                     pass
-        pictures.append((rel_id, placement))
+        pictures.append(((rel_id, _display_size(element)), placement))
     # Only compare floating positions in the same paragraph and reference frame.
     # Inline pictures, alignment rules and mixed reference frames retain XML order.
     positions = [p for _, p in pictures]
@@ -580,7 +605,7 @@ def _paragraph_image_rel_ids(paragraph: Paragraph) -> list[str]:
             else:
                 row[2].append(picture)
         pictures = [picture for _, _, row in rows for picture in sorted(row, key=lambda item: item[1][2])]
-    return [rel_id for rel_id, _ in pictures]
+    return [picture for picture, _ in pictures]
 
 
 def _table_image_refs(table, path=(), table_index=0):
@@ -599,8 +624,8 @@ def _table_image_refs(table, path=(), table_index=0):
             nested_index = 0
             for block in _iter_block_items(cell):
                 if isinstance(block, Paragraph):
-                    for rel_id in _paragraph_image_rel_ids(block):
-                        yield rel_id, list(current_path), label
+                    for rel_id, extent in _paragraph_pictures(block):
+                        yield rel_id, extent, list(current_path), label
                 else:
                     yield from _table_image_refs(block, current_path, nested_index)
                     nested_index += 1
@@ -609,17 +634,18 @@ def _table_image_refs(table, path=(), table_index=0):
             column += int(tc.grid_span)
 
 
-def _first_page_pictures(document: DocumentType, blocks: list) -> dict[int, list[tuple[Any, str, str]]]:
+def _first_page_pictures(document: DocumentType, blocks: list) -> dict[int, list[tuple[Any, str, str, Any]]]:
     """Pictures each section draws once, in the header and footer of its first page.
 
     Keyed by the index in ``blocks`` (the body's paragraphs and tables) of the block its section
-    starts with: (the header or footer part, the picture's relationship there, a caption). A
+    starts with: (the header or footer part, the picture's relationship there, a caption, its
+    displayed size). A
     section draws them only with "different first page" on, and without a header of its own it
     draws the one of the section before it. Headers and footers that run through a section are
     page furniture and are left out, as their text is.
     """
     position = {element: index for index, element in enumerate(blocks)}
-    found: dict[int, list[tuple[Any, str, str]]] = {}
+    found: dict[int, list[tuple[Any, str, str, Any]]] = {}
     held: dict[str, Any] = {}
     start = 0
     for section in document.sections:
@@ -634,7 +660,7 @@ def _first_page_pictures(document: DocumentType, blocks: list) -> dict[int, list
                 element = getattr(holder, "element", None)
                 for blip in element.iter(qn("a:blip")) if element is not None else ():
                     if rel_id := blip.get(qn("r:embed")) or blip.get(qn("r:link")):
-                        found.setdefault(start, []).append((holder, rel_id, caption))
+                        found.setdefault(start, []).append((holder, rel_id, caption, _display_size(blip)))
         # A section ends with the paragraph that carries its properties; the last one ends the body.
         paragraph = properties.getparent().getparent() if properties.getparent().tag == qn("w:pPr") else None
         start = position[paragraph] + 1 if paragraph in position else len(blocks)

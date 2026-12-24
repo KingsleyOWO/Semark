@@ -39,7 +39,7 @@ OCR_VOTE_POLICY = (
     "the author's typos and variant spellings: never 'correct' it, and do not fail a block for a spelling OCR "
     "confirms. verdict=delivery settles that line as delivered, even where your own reading of it differs. "
     "OCR is evidence, not certification: still check every other part of the picture against the pixels.")
-REVIEW_VERSION = "document-review-20261224.1-each-block-judged-alone"
+REVIEW_VERSION = "document-review-20261224.2-printed-lines-join-their-picture"
 # A page the review certified with no model: its Word text by the text layer, its pictures line by line.
 CROSS_READ_MATCH = "native_text_and_picture_lettering_match"
 CROSS_READ_HELD = "picture_lettering_unconfirmed"
@@ -507,19 +507,25 @@ class DocumentReview(AgenticRepair):
 
     async def _cross_read(self, ir, inventory, run_path, rebuild, progress=None):
         """Read every original picture twice more and write into the drafts what both readings agree on."""
-        from app.pipeline.picture_corrections import correct_drafts, document_wording
-
         pictures = self._original_pictures(ir, inventory)
         if progress and pictures:
             await progress({"phase": "picture_reading", "total": len(pictures), "completed": 0,
                             "message": "Reading each original picture a second time and with OCR"})
         self._readers = await self._picture_readers(pictures, inventory) if pictures else {}
-        if not rebuild:  # nothing can re-render the delivery: the drafts stay as written and are only judged
-            return
+        if rebuild:  # else nothing can re-render the delivery: the drafts stay as written and are only judged
+            await self._correct_drafts(ir, run_path, rebuild)
+
+    async def _correct_drafts(self, ir, run_path, rebuild, printed=None):
+        """Write into the stored drafts what the other readers agree on, and build the delivery again if one changed.
+
+        ``printed`` are the lines pages print inside pictures they draw as text, by picture.
+        """
+        from app.pipeline.picture_corrections import correct_drafts, document_wording
+
         result = correct_drafts(run_path / "outputs",
                                 {bid: str(read["reading"].get("text") or "") for bid, read in self._readers.items()},
                                 {bid: read["ocr"] for bid, read in self._readers.items()},
-                                document_wording(content_blocks(ir)))
+                                document_wording(content_blocks(ir)), printed)
         self.state["picture_corrections"] = result.get("summary", {})
         self._save()
         if result.get("changed"):
@@ -616,6 +622,32 @@ class DocumentReview(AgenticRepair):
         if placed and recorded:
             atomic_write_json(inventory.directory / "word-page-mapping.json",
                               {**recorded, "blocks": inventory.mapping_details}, ensure_ascii=False, indent=2)
+
+    async def _deliver_printed_lines(self, ir, inventory, run_path, rebuild):
+        """Write into the draft of a picture its page draws as text the lines that page prints inside it.
+
+        The page clips such a picture to a frame of the size the Word file displays it at, and
+        what it prints inside is the picture's own lettering, numbers included. A line no reader
+        had drafted was only reported as nobody's, and reached no delivery: one line of small
+        print on a slide of a 61-page report (2026-12-24). A picture the page paints from pixels
+        has its lettering there, and text printed over it is other content.
+        """
+        evidence = self._native_text_evidence(inventory)
+        lettering = {row.get("block_id"): row.get("all_text") or []
+                     for row in read_jsonl(run_path / "outputs/assets_index.jsonl")}
+        painted = getattr(inventory, "word_images", {})
+        printed = {}
+        for block in content_blocks(ir):
+            bid, extent = block.block_id, block.payload.get("word_source", {}).get("extent")
+            if block.type != BlockType.IMAGE or bid in painted or not extent:
+                continue
+            for page in inventory.mapping.get(bid) or []:
+                frame = evidence.picture_frame(page, extent, lettering.get(bid) or [])
+                if frame is not None:
+                    printed[bid] = evidence.printed_within(page, frame)
+                    break
+        if printed:
+            await self._correct_drafts(ir, run_path, rebuild, printed)
 
     def _cross_read_review(self, page, ir, inventory, run_path, record, bundle):
         """Judge a page of a Word document three readers read, with no model call; None hands it to the page audit.
@@ -1565,6 +1597,8 @@ class DocumentReview(AgenticRepair):
         if across:
             await self._cross_read(working, inventory, run_path, rebuild, progress)
             self._place_drawn_pictures(working, inventory, run_path)
+            if rebuild:
+                await self._deliver_printed_lines(working, inventory, run_path, rebuild)
         # Repairs wait until every source page has had its first audit, so no page changes under another's.
         repairs_follow = self.limits.recovery_enabled or not rebuild or self.limits.mode == "off" or across
         if repairs_follow:

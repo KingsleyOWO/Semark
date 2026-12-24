@@ -607,3 +607,99 @@ def test_values_of_a_word_chart_the_page_does_not_print_fail_it_with_their_origi
 
     assert proof.loose == [] and list(proof.faults) == ["t1"]
     assert proof.faults["t1"] == "values of a Word chart, taken from the data the file stores; the page does not print: 2019"
+
+
+# A picture Word keeps as a drawing is drawn on its page inside a frame of the size the file gives
+# it, and the frame is clipped: what the page prints inside is the picture's own lettering.
+SLIDE = ["方案比較", "基本方案每月三百元", "進階方案每月五百元", "尊榮方案每月九百元"]
+STORES = ["門市據點", "台北信義門市", "台中公益門市", "高雄夢時代門市"]
+
+
+def _framed(tmp_path, *frames, after=("以上為方案說明",), after_at=780, twice=0):
+    """A page of body lines around framed drawings: each frame is (x, y, width, height, lines).
+
+    ``twice`` clips each frame a second time, that much wider at its left and top.
+    """
+    path = tmp_path / "word.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((60, 40), "營運概況", fontname=FONT, fontsize=11)
+        for x, y, width, height, lines in frames:
+            drawn = set(page.get_contents())
+            for row, line in enumerate(lines):
+                page.insert_text((x + 20, y + 30 + 20 * row), line, fontname=FONT, fontsize=8)
+            bottom = page.rect.height - y - height
+            clip = f"q {x} {bottom} {width} {height} re W n\n".encode()
+            if twice:
+                clip = f"q {x - twice} {bottom} {width + twice} {height + twice} re W n\n".encode() + clip
+            for xref in set(page.get_contents()) - drawn:
+                pdf.update_stream(xref, clip + pdf.xref_stream(xref) + (b"\nQ" * (2 if twice else 1)) + b"\n")
+        for row, line in enumerate(after):
+            page.insert_text((60, after_at + 20 * row), line, fontname=FONT, fontsize=11)
+        pdf.save(path)
+    return NativePageText(path)
+
+
+def _corners(frame):
+    return [round(value) for value in frame]
+
+
+def test_the_frame_of_a_drawn_picture_is_the_region_of_its_size_that_prints_its_lettering(tmp_path):
+    evidence = _framed(tmp_path, (60, 100, 400, 225, [*SLIDE, "版權所有 北辰測試所", "12.5%"]))
+
+    frame = evidence.picture_frame(0, [400, 225], SLIDE)
+
+    assert _corners(frame) == [60, 100, 460, 325]
+    assert evidence.printed_within(0, frame) == [*SLIDE, "版權所有 北辰測試所", "12.5%"]
+
+
+def test_a_frame_a_point_off_the_size_the_file_gives_is_still_the_pictures(tmp_path):
+    evidence = _framed(tmp_path, (60, 100, 399, 224, SLIDE))
+
+    assert _corners(evidence.picture_frame(0, [400.2, 225.1], SLIDE)) == [60, 100, 459, 324]
+
+
+def test_a_region_of_another_size_is_not_the_pictures_frame(tmp_path):
+    evidence = _framed(tmp_path, (60, 100, 400, 225, SLIDE))
+
+    assert evidence.picture_frame(0, [400, 230], SLIDE) is None
+    assert evidence.picture_frame(0, [395, 225], SLIDE) is None
+
+
+def test_a_region_of_the_pictures_size_printing_other_words_is_not_its_frame(tmp_path):
+    evidence = _framed(tmp_path, (60, 100, 400, 225, STORES))
+
+    assert evidence.picture_frame(0, [400, 225], SLIDE) is None
+
+
+def test_of_two_frames_of_one_size_a_picture_has_the_one_printing_its_lettering(tmp_path):
+    evidence = _framed(tmp_path, (60, 100, 400, 225, SLIDE), (60, 400, 400, 225, STORES))
+
+    assert _corners(evidence.picture_frame(0, [400, 225], SLIDE)) == [60, 100, 460, 325]
+    assert _corners(evidence.picture_frame(0, [400, 225], STORES)) == [60, 400, 460, 625]
+
+
+def test_two_frames_printing_a_pictures_lettering_alike_are_neither_its_frame_for_sure(tmp_path):
+    evidence = _framed(tmp_path, (60, 100, 400, 225, SLIDE), (60, 400, 400, 225, SLIDE))
+
+    assert evidence.picture_frame(0, [400, 225], SLIDE) is None
+
+
+def test_a_frame_the_page_clips_twice_a_hair_apart_is_one_frame(tmp_path):
+    # One slide of a 61-page report was clipped to two regions half a point apart (2026-12-24).
+    evidence = _framed(tmp_path, (60, 100, 400, 225, SLIDE), twice=0.5)
+
+    assert _corners(evidence.picture_frame(0, [400, 225], SLIDE)) == [60, 100, 460, 325]
+
+
+def test_a_page_that_prints_a_pictures_words_with_no_frame_around_them_has_no_frame_for_it(tmp_path):
+    evidence = NativePageText(_pdf(tmp_path, [["營運概況", *SLIDE]]))
+
+    assert evidence.picture_frame(0, [400, 225], SLIDE) is None
+
+
+def test_a_line_the_edge_of_a_frame_only_brushes_is_not_printed_within_it(tmp_path):
+    # The line under the frame stands a hair into it, as a paragraph set tight under a picture does.
+    evidence = _framed(tmp_path, (60, 100, 400, 225, SLIDE), after_at=333)
+
+    assert evidence.printed_within(0, evidence.picture_frame(0, [400, 225], SLIDE)) == SLIDE

@@ -43,6 +43,10 @@ PRINTED_MIN_CHARS = 4
 PRINTED_SHARE = 3
 
 
+# A page clips a picture it draws to a frame of the size the file displays it at, to within this many
+# points: the frames of 4 drawn pictures of one report were up to 1.1 points smaller (2026-12-24).
+FRAME_TOLERANCE = 2.5
+
 # A chart Word draws from stored data shows bars or lines; the numbers behind them are in the file only.
 CHART_VALUES = "values of a Word chart, taken from the data the file stores; the page does not print: "
 
@@ -187,10 +191,15 @@ class NativePageText:
                     return found
         return -1
 
+    @staticmethod
+    def _telling_lines(lettering: Sequence[str]) -> set[str]:
+        """A picture's delivered lines, those long enough that print does not meet them by accident."""
+        return {n for n in (_norm(line) for entry in lettering for line in str(entry).split("\n"))
+                if len(n) >= PRINTED_MIN_CHARS}
+
     def _printed_lines(self, page: int, lettering: Sequence[str]) -> tuple[int, int]:
         """(how many of a picture's delivered lines the page prints as lines of its own, of how many)."""
-        lines = {n for n in (_norm(line) for entry in lettering for line in str(entry).split("\n"))
-                 if len(n) >= PRINTED_MIN_CHARS}
+        lines = self._telling_lines(lettering)
         return len(lines.intersection(self.lines[page])), len(lines)
 
     def prints(self, page: int, lettering: Sequence[str]) -> bool:
@@ -207,6 +216,53 @@ class NativePageText:
         if any(count * PRINTED_SHARE > found[best] for page, count in found.items() if page != best):
             return None
         return best
+
+    def _frames(self, page: int, extent: Sequence[float]) -> list[fitz.Rect]:
+        """The regions of this size the page clips a drawing to; one clipped twice a hair apart is one."""
+        with fitz.open(self._path) as document:
+            clips = [fitz.Rect(drawing["scissor"]) for drawing in document[page].get_drawings(extended=True)
+                     if drawing.get("type") == "clip"]
+        frames: list[fitz.Rect] = []
+        for clip in clips:
+            if (abs(clip.width - extent[0]) <= FRAME_TOLERANCE and abs(clip.height - extent[1]) <= FRAME_TOLERANCE
+                    and not any(max(abs(a - b) for a, b in zip(clip, frame)) <= FRAME_TOLERANCE for frame in frames)):
+                frames.append(clip)
+        return frames
+
+    def picture_frame(self, page: int, extent: Sequence[float], lettering: Sequence[str]) -> fitz.Rect | None:
+        """Where the page draws a picture it prints as text: the region of the picture's size printing its lettering.
+
+        ``extent`` is the size in points the Word file displays the picture at. A region counts by
+        the rule that gives such a picture its page (``prints``), for the lines printed inside it.
+        None when no region of that size prints the lettering, or two may.
+        """
+        lines = self._telling_lines(lettering)
+        found = [(len(lines.intersection(_norm(line) for line in self.printed_within(page, frame))), frame)
+                 for frame in self._frames(page, extent)]
+        count, best = max(found, key=lambda item: item[0], default=(0, None))
+        if count < PRINTED_MIN_LINES or count * PRINTED_SHARE < len(lines):
+            return None
+        if any(other * PRINTED_SHARE > count for other, frame in found if frame is not best):
+            return None
+        return best
+
+    def printed_within(self, page: int, frame: Sequence[float]) -> list[str]:
+        """The lines the page prints with their middle inside a region, as printed.
+
+        A line the region's edge only brushes (the paragraph set tight under a picture) is not inside.
+        """
+        region = fitz.Rect(frame)
+        with fitz.open(self._path) as document:
+            # With the flags of plain text, the lines are cut as the ones ``lines`` holds are.
+            blocks = document[page].get_text("dict", flags=fitz.TEXTFLAGS_TEXT)["blocks"]
+        inside = []
+        for block in blocks:
+            for line in block.get("lines", ()):
+                x0, y0, x1, y1 = line["bbox"]
+                if region.contains(fitz.Point((x0 + x1) / 2, (y0 + y1) / 2)):
+                    inside += [printed.strip() for printed in "".join(span["text"] for span in line["spans"]).splitlines()
+                               if _norm(printed)]
+        return inside
 
     def draws_shapes(self, page: int) -> bool:
         """Whether the page draws something with an area: a figure, not the rules and borders of a table."""

@@ -239,7 +239,7 @@ def test_floating_images_follow_visual_rows_only_in_comparable_frames(tmp_path):
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
 
-    from app.adapters.word import _paragraph_image_rel_ids
+    from app.adapters.word import _paragraph_pictures
 
     picture = tmp_path / "picture.png"
     Image.new("RGB", (40, 40), "blue").save(picture)
@@ -264,11 +264,11 @@ def test_floating_images_follow_visual_rows_only_in_comparable_frames(tmp_path):
             inline.insert(0, position)
         next(inline.iter(qn("a:blip"))).set(qn("r:embed"), rel)
         anchors.append(inline)
-    assert _paragraph_image_rel_ids(paragraph) == ["left", "middle", "right", "next"]
+    assert [rel_id for rel_id, _ in _paragraph_pictures(paragraph)] == ["left", "middle", "right", "next"]
     anchors[0].find(qn("wp:positionH")).set("relativeFrom", "page")
-    assert _paragraph_image_rel_ids(paragraph) == ["right", "left", "middle", "next"]
+    assert [rel_id for rel_id, _ in _paragraph_pictures(paragraph)] == ["right", "left", "middle", "next"]
     anchors[0].tag = qn("wp:inline")
-    assert _paragraph_image_rel_ids(paragraph) == ["right", "left", "middle", "next"]
+    assert [rel_id for rel_id, _ in _paragraph_pictures(paragraph)] == ["right", "left", "middle", "next"]
 
 
 def test_word_original_image_evidence_is_pixel_faithful_and_hash_bound(tmp_path):

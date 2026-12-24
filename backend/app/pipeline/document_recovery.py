@@ -942,15 +942,18 @@ class RecoveryController:
                         "remaining_calls": available_calls,
                         "remaining_seconds": round(available_seconds, 1),
                     }, None, RecoveryDecision)
-                    if decision.action not in allowed and decision.action in estimates:
-                        self.out_of_budget(issue, reason="Planner selected a tool outside the available allowance",
-                                           estimated_cost=estimates[decision.action])
-                        break
                     if (decision.action == "ocr_image" and decision.region in (None, [0, 0, 1000, 1000])
                             and "repair_image" in allowed):
                         # The repair reads the whole picture with PaddleOCR itself (rerun 2026-10-15: a
                         # separate plan and OCR before each repair, 68 plans and 415 s in one report).
+                        # Read as that repair before the allowance is checked: where OCR is set up its
+                        # own plan is priced dearer than the repair, and the plan was refused as out of
+                        # the allowance with the repair it stands for still affordable (2026-12-24).
                         decision = decision.model_copy(update={"action": "repair_image", "region": None, "scale": 1})
+                    if decision.action not in allowed and decision.action in estimates:
+                        self.out_of_budget(issue, reason="Planner selected a tool outside the available allowance",
+                                           estimated_cost=estimates[decision.action])
+                        break
                     if decision.action in {"repair_image", "ocr_image"} and decision.action not in allowed:
                         # Said before any target check: a repaired picture is no target, and naming it
                         # under a tool this issue does not offer taught the planner nothing.
